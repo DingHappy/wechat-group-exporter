@@ -1,0 +1,280 @@
+"""USB navigation for the tested portrait WeChat layout. No messages are sent."""
+
+from __future__ import annotations
+
+import io
+import re
+import subprocess
+import threading
+import unicodedata
+from collections.abc import Callable, Iterable
+
+import numpy as np
+from PIL import Image, ImageOps
+from pypinyin import lazy_pinyin
+
+SIZE = (1156, 2510)
+MAIN = "com.tencent.mm.ui.LauncherUI"
+SEARCH = "com.tencent.mm.plugin.fts.ui.FTSMainUI"
+CHAT = "com.tencent.mm.ui.chatting.ChattingUI"
+TITLE = (155, 143, 1005, 279)
+TOOLS = (10, 2300, 110, 2425)
+Line = tuple[str, int, int, int, int]
+RETRY = "请在手机微信中打开目标群，收起键盘后重试。"
+
+
+def _normal(text: str) -> str:
+    return "".join(unicodedata.normalize("NFKC", text).split())
+
+
+def _group(text: str, name: str) -> bool:
+    # An individual contact, a result snippet and a bare mention are not groups.
+    match = re.fullmatch(r"(.+)\(([1-9][0-9]*)人?\)", _normal(text))
+    return bool(match and match[1] == _normal(name))
+
+
+def _query(name: str) -> str:
+    prefix = re.match(r"[A-Za-z0-9]{3,}", name)
+    if prefix:
+        return prefix[0][:40]
+    # Only ASCII letters and digits may reach the remote shell.
+    pinyin = "".join(lazy_pinyin(name))
+    return re.sub("[^A-Za-z0-9]", "", pinyin)[:60]
+
+
+def _results(lines: Iterable[Line], name: str) -> list[tuple[int, int]]:
+    matches = []
+    in_groups = False
+    for text, x, y, right, bottom in sorted(lines, key=lambda item: item[2]):
+        if x < 160:
+            # Avatars can also be recognized as text at the left margin.
+            section = _normal(text)
+            if section == "群聊":
+                in_groups = True
+            elif section in {
+                "联系人",
+                "聊天记录",
+                "公众号",
+                "小程序",
+                "文件",
+                "功能",
+                "服务",
+                "搜索网络结果",
+            }:
+                in_groups = False
+        elif in_groups and 175 <= x <= 275 and _group(text, name):
+            matches.append(((x + right) // 2, (y + bottom) // 2))
+    return matches
+
+
+class Phone:
+    def __init__(
+        self, adb_path: str, lines: Callable[[Image.Image], Iterable[Line]], stop: threading.Event
+    ):
+        self.adb_path = adb_path
+        self.lines = lines
+        self.stop = stop
+        self.serial = ""
+        self._activity = ""
+        self._title = None
+        self._tools = None
+
+    def _wait(self, delay: float = 0) -> None:
+        if self.stop.wait(delay):
+            raise InterruptedError("已停止")
+
+    def _run(self, *args: str) -> bytes:
+        self._wait()
+        try:
+            result = subprocess.run(
+                [self.adb_path, *args],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=False,
+                timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError("ADB 响应超时，请检查 USB 连接和手机授权。") from error
+        except OSError as error:
+            raise RuntimeError("无法启动 adb.exe，请检查程序目录和 Android SDK。") from error
+        self._wait()
+        if result.returncode:
+            detail = result.stderr.decode(errors="replace").lower()
+            for keyword, message in (
+                ("unauthorized", "请解锁手机，允许这台电脑进行 USB 调试。"),
+                ("offline", "手机处于离线状态，请重新连接 USB 并开启 USB 调试。"),
+                ("more than one", "检测到多台 USB 设备，请只连接一台安卓手机。"),
+                ("securityexception", "手机拒绝模拟操作，请检查 USB 调试（安全设置）权限。"),
+            ):
+                if keyword in detail:
+                    raise RuntimeError(message)
+            raise RuntimeError("ADB 操作失败，请检查数据线、USB 调试及手机授权。")
+        return result.stdout
+
+    def _device(self, *args: str) -> bytes:
+        if not self.serial:
+            raise RuntimeError("请先连接一台安卓手机。")
+        return self._run("-s", self.serial, *args)
+
+    def _shell(self, *args: str) -> str:
+        return self._device("shell", *args).decode(errors="replace").strip()
+
+    def connect(self) -> str:
+        # -d binds only to USB and rejects multiple physical devices.
+        self.serial = ""
+        self._activity = ""
+        serial = self._run("-d", "get-serialno").decode(errors="replace").strip()
+        if not serial or serial == "unknown":
+            raise RuntimeError("请连接一台安卓手机并允许 USB 调试。")
+        self.serial = serial
+        self._device("get-state")
+        return self._shell("getprop", "ro.product.model") or "安卓手机"
+
+    def _focus(self) -> str:
+        state = self._shell("dumpsys window | grep mCurrentFocus")
+        match = re.search(r"\bcom\.tencent\.mm/([a-zA-Z0-9_.$]+)", state)
+        if not match:
+            return ""
+        return "com.tencent.mm" + match[1] if match[1].startswith(".") else match[1]
+
+    def _require(self, expected: str) -> None:
+        self._wait()
+        if not expected or self._focus() != expected:
+            raise RuntimeError("手机页面发生变化，请保持微信在前台。" + RETRY)
+
+    def _capture(self, activity: str) -> Image.Image:
+        self._require(activity)
+        data = self._device("exec-out", "screencap", "-p")
+        try:
+            with Image.open(io.BytesIO(data)) as screenshot:
+                if screenshot.size != SIZE:
+                    raise RuntimeError("当前版本支持 1156 × 2510 竖屏，请检查手机分辨率和方向。")
+                image = screenshot.convert("RGB")
+        except OSError as error:
+            raise RuntimeError("截图失败，请解锁手机并保持微信在前台。") from error
+        if np.median(np.asarray(image.crop(TITLE))) < 210:
+            raise RuntimeError("请将微信切换为浅色模式，并关闭弹窗。")
+        return image
+
+    def _input(self, activity: str, *args: str) -> None:
+        self._require(activity)
+        self._shell("input", *args)
+
+    def _headings(self, im: Image.Image) -> list[str]:
+        return [_normal(row[0]) for row in self.lines(im.crop(TITLE))]
+
+    def verify_title(self, im: Image.Image, name: str) -> bool:
+        if im.size != SIZE or not _normal(name):
+            return False
+        return any(_group(text, name) for text in self._headings(im))
+
+    def _attach(self, image: Image.Image, activity: str) -> Image.Image:
+        self._require(activity)
+        title = np.asarray(image.crop(TITLE))
+        tools = np.asarray(image.crop(TOOLS))
+        if np.count_nonzero(tools[:, :, 0] < 100) < 80:
+            raise RuntimeError("未找到微信底部工具栏，请收起手机键盘或表情面板。")
+        self._title = title
+        self._tools = tools
+        self._activity = activity
+        return image
+
+    def _find_result(self, name: str) -> tuple[int, int]:
+        # Exclude the search box itself. Coordinates below this crop are local.
+        for delay in (0.85, 0.6, 0.9):
+            self._wait(delay)
+            screen = self._capture(SEARCH)
+            rows = self.lines(screen.crop((0, 330, 1156, 2160)))
+            matches = _results(rows, name)
+            if len(matches) > 1:
+                raise RuntimeError("搜到多个同名群。" + RETRY)
+            if matches:
+                x, y = matches[0]
+                return x, y + 330
+        raise RuntimeError("搜索结果中未识别到完全匹配的群聊。" + RETRY)
+
+    def _search(self, name: str) -> Image.Image:
+        query = _query(name)
+        if not query:
+            raise RuntimeError("群名缺少可搜索的拼音或数字。" + RETRY)
+        self._input(MAIN, "tap", "960", "212")
+        self._wait(0.75)
+        screen = self._capture(SEARCH)
+        field = screen.crop((185, 170, 980, 305))
+        hint = "".join(row[0] for row in self.lines(field))
+        if "搜索" not in _normal(hint):
+            high_contrast = ImageOps.autocontrast(field.convert("L")).convert("RGB")
+            hint = "".join(row[0] for row in self.lines(high_contrast))
+        if "搜索" not in _normal(hint):
+            raise RuntimeError("未确认微信搜索框为空。" + RETRY)
+        self._input(SEARCH, "text", query)
+        x, y = self._find_result(name)
+        self._input(SEARCH, "tap", str(x), str(y))
+        for delay in (0.8, 0.7):
+            self._wait(delay)
+            activity = self._focus()
+            if activity in (MAIN, CHAT):
+                image = self._capture(activity)
+                if self.verify_title(image, name):
+                    return self._attach(image, activity)
+        raise RuntimeError("群标题或人数未通过核对。" + RETRY)
+
+    def open_group(self, name: str) -> Image.Image:
+        self._activity = ""
+        self._title = self._tools = None
+        name = name.strip()
+        if not name:
+            raise ValueError("请填写群名。")
+        if not self._focus():
+            self._shell(
+                "am",
+                "start",
+                "-a",
+                "android.intent.action.MAIN",
+                "-c",
+                "android.intent.category.LAUNCHER",
+                "-n",
+                "com.tencent.mm/.ui.LauncherUI",
+            )
+            self._wait(1.3)
+        for _ in range(5):
+            activity = self._focus()
+            if activity not in (MAIN, CHAT, SEARCH):
+                raise RuntimeError("请解锁手机，打开微信并切换到消息列表。")
+            if activity != SEARCH:
+                image = self._capture(activity)
+                headings = self._headings(image)
+                if any(_group(text, name) for text in headings):
+                    return self._attach(image, activity)
+                if activity == MAIN:
+                    if any(re.fullmatch(r"微信(?:\(\d+\+?\))?", text) for text in headings):
+                        return self._search(name)
+                    if not any(re.fullmatch(r".+\([1-9][0-9]*人?\)", text) for text in headings):
+                        raise RuntimeError("请先回到微信消息列表，或直接进入目标群。")
+            # Search may need two BACK actions, one to dismiss the soft keyboard.
+            self._input(activity, "keyevent", "4")
+            self._wait(0.6)
+        raise RuntimeError("无法回到微信消息列表。" + RETRY)
+
+    def frame(self) -> Image.Image:
+        if self._title is None or not self._activity:
+            raise RuntimeError("请先核对并打开目标群。")
+        image = self._capture(self._activity)
+        title = np.asarray(image.crop(TITLE))
+        toolbar = np.asarray(image.crop(TOOLS))
+        if not np.array_equal(title, self._title) or np.mean(toolbar != self._tools) > 0.04:
+            self._activity = ""
+            raise RuntimeError("聊天标题或工具栏已变化，已暂停采集。")
+        return image
+
+    def swipe(self, delta: int, duration: int) -> None:
+        self._wait()
+        if not self._activity or self._title is None:
+            raise RuntimeError("请先核对并打开目标群。")
+        if not (0 < abs(delta) <= 1750 and 100 <= duration <= 4000):
+            raise ValueError("滑动范围或时长超出支持范围。")
+        start = 1250 - delta // 2
+        self._input(
+            self._activity, "swipe", "541", str(start), "541", str(start + delta), str(duration)
+        )

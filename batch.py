@@ -1,0 +1,129 @@
+"""Run each selected group on a single connected phone, in display order."""
+
+import os
+import re
+import shutil
+import tempfile
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from capture import collect
+
+
+@dataclass(frozen=True)
+class Job:
+    groups: tuple[str, ...]
+    destination: Path
+    limit: int = 0
+
+
+def split_names(text):
+    # A real group name may contain commas or spaces.
+    return list(dict.fromkeys(s.strip() for s in text.splitlines() if s.strip()))
+
+
+def adb_location():
+    candidates = [shutil.which("adb.exe")]
+    for var in ("ANDROID_SDK_ROOT", "ANDROID_HOME"):
+        if os.environ.get(var):
+            candidates.append(Path(os.environ[var]) / "platform-tools/adb.exe")
+    candidates.extend(
+        [
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Android/Sdk/platform-tools/adb.exe",
+        ]
+    )
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return str(Path(candidate).resolve())
+    raise RuntimeError("找不到 adb.exe，请将 Android platform-tools 加入 PATH。")
+
+
+def new_batch(destination):
+    destination.mkdir(parents=True, exist_ok=True)
+    prefix = datetime.now().strftime("群聊导出_%Y%m%d_%H%M%S")
+    folder = destination / prefix
+    for suffix in range(1000):
+        try:
+            folder.mkdir()
+            return folder
+        except FileExistsError:
+            folder = destination / f"{prefix}_{suffix + 1}"
+    raise FileExistsError("无法创建新的导出文件夹")
+
+
+def group_dir(root, index, name):
+    label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)[:52].strip(" .") or "群聊"
+    return root / f"{index:02d} {label}"
+
+
+def explain(exc):
+    if isinstance(exc, InterruptedError):
+        return "按要求停止"
+    if isinstance(exc, (RuntimeError, ValueError, FileNotFoundError, PermissionError, OSError)):
+        return str(exc)[:220] or "设备连接或文件读写异常"
+    return f"操作中断（{type(exc).__name__}）"
+
+
+def run_job(job, phone, stop, emit, writer=None):
+    """Emit (event, group name, detail) to the UI, without logging chat text."""
+    if writer is None:
+        from report import write_report
+
+        writer = write_report
+    model = phone.connect()
+    emit("device", "", model)
+    if stop.is_set():
+        emit("end", "", "已停止")
+        return
+    folder = new_batch(job.destination)
+    emit("folder", "", str(folder))
+    for i, group in enumerate(job.groups, start=1):
+        if stop.is_set():
+            break
+
+        def tell(msg, group=group):
+            emit("progress", group, msg)
+
+        pages = []
+        part = False
+        problem = ""
+        result_folder = group_dir(folder, i, group)
+        try:
+            temp = Path(tempfile.mkdtemp(dir=folder, prefix=".pages-"))
+            try:
+                try:
+                    reason = collect(phone, group, job.limit, temp, pages, stop, tell)
+                except Exception as exc:
+                    if not pages:
+                        raise
+                    part = True
+                    problem = explain(exc)
+                    reason = f"{problem}。已导出此前对齐的 {len(pages)} 屏。"
+                tell(f"正在整理 {len(pages)} 屏")
+                result_folder.mkdir()
+                report = writer(result_folder, group, pages, reason, tell)
+            except Exception as exc:
+                if not pages:
+                    shutil.rmtree(temp, ignore_errors=True)
+                    raise
+                # A failed export should still leave recoverable frames.
+                evidence = folder / f"{i:02d} 待整理截图"
+                try:
+                    temp.rename(evidence)
+                except OSError:
+                    evidence = temp
+                raise RuntimeError(
+                    f"生成文件失败，原始页面在 {evidence.name}。{explain(exc)}"
+                ) from exc
+            else:
+                shutil.rmtree(temp, ignore_errors=True)
+            if part:
+                emit("partial", group, f"{len(pages)} 屏 · {problem}")
+            else:
+                emit("saved", group, f"{len(pages)} 屏 · {report['rows']} 条")
+        except InterruptedError:
+            emit("stopped", group, "已停止")
+        except Exception as exc:
+            emit("error", group, explain(exc))
+    emit("end", "", "已停止" if stop.is_set() else "任务结束")

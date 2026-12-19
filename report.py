@@ -1,0 +1,366 @@
+"""Stream previously captured WeChat screens into a local, portable transcript."""
+
+from __future__ import annotations
+
+import hashlib
+import html
+import re
+import tempfile
+from collections import OrderedDict
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import xlsxwriter
+from PIL import Image
+
+CHAT_BOX = (0, 298, 1124, 2278)
+PAGE_HEIGHT = CHAT_BOX[3] - CHAT_BOX[1]
+BACKGROUND = 237
+SHEET_ROWS = 60000  # Excel has a separate per-sheet hyperlink limit.
+Page = tuple[Path, int]
+
+
+def _runs(mask: np.ndarray, gap: int) -> list[tuple[int, int]]:
+    indices = np.flatnonzero(mask)
+    if not indices.size:
+        return []
+    splits = np.where(np.diff(indices) > gap + 1)[0] + 1
+    return [(int(run[0]), int(run[-1]) + 1) for run in np.split(indices, splits)]
+
+
+def _direction(ink: np.ndarray) -> str:
+    for start, end, side in ((34, 150, "left"), (1007, 1122, "right")):
+        if np.count_nonzero(ink[:125, start:end].sum(axis=1) > 70) > 75:
+            return side
+    return "center"
+
+
+@dataclass
+class Block:
+    pixels: np.ndarray
+    side: str
+    edge: bool
+
+
+def _blocks(pages: list[Page], notify: Callable[[str], None]) -> Iterator[Block]:
+    """Keep overlap pixels only once, retaining an unfinished bubble across pages."""
+    carry = np.empty((0, CHAT_BOX[2], 3), dtype=np.uint8)
+    at_start = True
+    for index in reversed(range(len(pages))):
+        path, shift = pages[index]
+        if (index == 0 and shift != 0) or (index > 0 and not 0 < shift < PAGE_HEIGHT):
+            raise ValueError("截图重叠数据无效，请重新采集。")
+        height = shift if index else PAGE_HEIGHT
+        with Image.open(path) as image:
+            if image.size != (1156, 2510):
+                raise ValueError("截图尺寸与当前微信识别布局不匹配。")
+            chunk = np.asarray(image.crop((0, 298, 1124, 298 + height)).convert("RGB"))
+        pixels = np.concatenate((carry, chunk))
+        ink = np.any(pixels != BACKGROUND, axis=2)
+        spans = []
+        for start, end in _runs(ink.any(axis=1), 25):
+            side = _direction(ink[start:end])
+            # An attached quote has no avatar and sits close below the bubble.
+            if (
+                spans
+                and side == "center"
+                and spans[-1][2] != "center"
+                and start - spans[-1][1] <= 44
+            ):
+                spans[-1] = (spans[-1][0], end, spans[-1][2])
+            else:
+                spans.append((start, end, side))
+
+        cut = len(pixels)
+        if index and spans and len(pixels) - spans[-1][1] <= 44:
+            # Wait for the next screen before deciding if the last run is complete.
+            # A partial avatar could still belong to a new message.
+            cut = spans.pop()[0]
+            if spans and cut - spans[-1][1] <= 44:
+                cut = spans.pop()[0]
+        for start, end, side in spans:
+            edge = (at_start and start == 0) or (not index and end == len(pixels))
+            yield Block(pixels[start:end], side, edge)
+        if len(pixels) - cut > 8000:
+            # An unbroken image or a layout change must not grow the buffer forever.
+            yield Block(pixels[cut:], "center", True)
+            cut = len(pixels)
+        carry = pixels[cut:].copy()
+        at_start = at_start and cut == 0
+        notify(f"正在整理第 {len(pages) - index} / {len(pages)} 屏")
+
+
+class Recognizer:
+    """PaddleOCR CTC recognizer for one line at a time. No external service."""
+
+    def __init__(self):
+        import onnxruntime as ort
+
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 3
+        options.inter_op_num_threads = 1
+        model = Path(__file__).resolve().with_name("rec.onnx")
+        self.session = ort.InferenceSession(str(model), options, providers=["CPUExecutionProvider"])
+        self.input_name = self.session.get_inputs()[0].name
+        characters = self.session.get_modelmeta().custom_metadata_map["character"]
+        self.alphabet = [""] + characters.split("\n") + [" "]
+        self.cache = OrderedDict()
+
+    def line(self, image: np.ndarray) -> tuple[str, float]:
+        height, width = image.shape[:2]
+        key = (height, width, hashlib.blake2b(image.tobytes(), digest_size=16).digest())
+        if key in self.cache:
+            self.cache.move_to_end(key)
+            return self.cache[key]
+        target = min(1600, max(12, round(width * 48 / height)))
+        resized = Image.fromarray(image).resize((target, 48), Image.Resampling.BILINEAR)
+        data = np.zeros((1, 3, 48, max(160, target + 9)), dtype=np.float32)
+        data[0, :, :, :target] = np.asarray(resized)[:, :, ::-1].transpose(2, 0, 1) / 127.5 - 1
+        matrix = self.session.run(None, {self.input_name: data})[0][0]
+        ids = matrix.argmax(axis=1)
+        selected = (ids != 0) & (ids != np.r_[-1, ids[:-1]])
+        text = "".join(self.alphabet[i] for i in ids[selected]).strip()
+        score = float(matrix.max(axis=1)[selected].mean()) if selected.any() else 0.0
+        if len(self.cache) >= 1024:
+            self.cache.popitem(last=False)
+        self.cache[key] = text, score
+        return text, score
+
+    def scan(self, pixels: np.ndarray, gray=False) -> tuple[str, float]:
+        if not pixels.size:
+            return "", 0.0
+        mask = pixels[:, :, 0] < 221 if gray else pixels[:, :, 1] < 154
+        lines = []
+        for start, end in _runs(mask.any(axis=1), 11):
+            if not 8 <= end - start <= 100:
+                continue
+            columns = np.flatnonzero(mask[start:end].any(axis=0))
+            image = pixels[start:end, columns[0] : columns[-1] + 1]
+            if gray:
+                level = image[:, :, 0].astype("float32")
+                enhanced = np.clip((level - 140) * 255 / 97, 0, 255).astype("uint8")
+                image = np.repeat(enhanced[:, :, None], 3, axis=2)
+            pad = max(4, round((end - start) * 0.21))
+            padded = np.pad(image, ((pad, pad), (7, 7), (0, 0)), constant_values=255)
+            lines.append(self.line(padded))
+        return "".join(text for text, _ in lines), min((score for _, score in lines), default=0)
+
+
+@dataclass
+class Message:
+    kind: str
+    sender: str
+    text: str
+    review: bool = False
+
+
+def _read(block: Block, ocr: Recognizer) -> Message:
+    pixels = block.pixels
+    if block.edge:
+        return Message("边界片段", "待核对", "截图边界处的内容，请查看原图。", True)
+    if block.side == "center":
+        text, score = ocr.scan(pixels, gray=True)
+        if re.fullmatch(r".{0,25}?\d{1,2}[:：]\d{2}", text):
+            label = re.sub(r"(?<=\d)[:：](?=\d{2}$)", ":", text)
+            label = re.sub(r"(?<=[日一二三四五六天昨])(?=\d{1,2}:\d{2}$)", " ", label)
+            return Message("时间", "", label, score < 0.88)
+        return Message("提示", "微信", text or "请查看原图", score < 0.88)
+    left = block.side == "left"
+    sender, name_score = ocr.scan(pixels[:50, 175:1010], gray=True) if left else ("我", 1)
+    sender = sender or "群成员"
+    body = pixels[56:] if left else pixels
+    if len(body) >= 114:
+        stripe = body[:, 205:228] if left else body[:, 927:950]
+        if left:
+            color = np.all(stripe == 255, axis=2)
+        else:
+            color = (stripe[:, :, 1] > 202) & (stripe[:, :, 0] < 190) & (stripe[:, :, 2] < 190)
+        if color[:25].mean() > 0.86:
+            # A text bubble is 118 px high plus 72 px per extra line.
+            # A quote may continue below the main white/green bubble.
+            for stop in range(118, len(body) + 4, 72):
+                if color[stop - 22 : stop].mean() < 0.74:
+                    continue
+                if len(body) - stop > 3 and color[stop : stop + 10].mean() > 0.20:
+                    continue
+                text, score = ocr.scan(body[:stop, 183:973])
+                if text:
+                    kind = "文字"
+                    if len(body) - stop > 12:
+                        quote, quote_score = ocr.scan(body[stop + 3 :, 180:975], gray=True)
+                        text += "\n引用或附加内容　" + (quote or "请查看原图")
+                        score = min(score, quote_score)
+                        kind = "文字及引用"
+                    return Message(kind, sender, text, min(score, name_score) < 0.88)
+                break
+    return Message("图文或其他", sender, "查看图片、表情或其他消息截图", name_score < 0.88)
+
+
+def _escape(value: str) -> str:
+    literal = html.escape(value, quote=False)
+    return re.sub(r"([\\*_#\[\]~|" + chr(96) + r"])", r"\\\1", literal).replace("\n", "  \n")
+
+
+class Spreadsheet:
+    def __init__(self, book, title: str, context: str):
+        self.book = book
+        self.title = title
+        self.context = context
+        self.count = 0
+        self.sheet = None
+        common = {"font_name": "微软雅黑", "font_size": 10, "valign": "vcenter"}
+        self.heading = book.add_format(
+            {
+                **common,
+                "bg_color": "#15344A",
+                "font_color": "white",
+                "font_size": 14,
+                "bold": True,
+                "indent": 1,
+            }
+        )
+        self.details = book.add_format(
+            {
+                **common,
+                "bg_color": "#E3F2F2",
+                "font_color": "#214C54",
+                "text_wrap": True,
+                "indent": 1,
+            }
+        )
+        self.columns = book.add_format(
+            {
+                **common,
+                "bg_color": "#126F73",
+                "font_color": "white",
+                "bold": True,
+                "align": "center",
+            }
+        )
+        self.styles = []
+        for tint in ("#FFFFFF", "#F0F6F9"):
+            props = {
+                **common,
+                "bg_color": tint,
+                "font_color": "#19364A",
+                "text_wrap": True,
+                "indent": 1,
+            }
+            self.styles.append(
+                (
+                    book.add_format(props),
+                    book.add_format({**props, "font_color": "#0066A2", "underline": True}),
+                )
+            )
+        self.alert = book.add_format(
+            {**common, "bg_color": "#FFF0CD", "font_color": "#834D00", "align": "center"}
+        )
+        self._new_sheet()
+
+    def _new_sheet(self):
+        number = self.count // SHEET_ROWS + 1
+        self.sheet = self.book.add_worksheet("聊天记录" if number == 1 else f"聊天记录 {number}")
+        sheet = self.sheet
+        sheet.hide_gridlines(2)
+        sheet.freeze_panes(3, 2)
+        for col, width in enumerate((11, 25, 22, 17, 71, 14, 16)):
+            sheet.set_column(col, col, width)
+        sheet.set_row(0, 35)
+        sheet.merge_range(0, 0, 0, 6, self.title, self.heading)
+        sheet.set_row(1, 43)
+        sheet.merge_range(1, 0, 1, 6, self.context, self.details)
+        sheet.set_row(2, 26)
+        sheet.write_row(
+            2,
+            0,
+            ["序号", "微信时间分组", "发言人", "类型", "消息内容", "识别提示", "原始画面"],
+            self.columns,
+        )
+        sheet.set_landscape()
+        sheet.fit_to_pages(1, 0)
+        sheet.repeat_rows(0, 2)
+        sheet.set_tab_color("#126F73")
+
+    def append(self, item, label, evidence):
+        if self.count and self.count % SHEET_ROWS == 0:
+            self.finish()
+            self._new_sheet()
+        row = 3 + self.count % SHEET_ROWS
+        plain, link = self.styles[self.count % 2]
+        self.count += 1
+        sheet = self.sheet
+        height = sum(max(1, (len(line) + 29) // 30) for line in item.text.splitlines())
+        sheet.set_row(row, min(405, max(32, 12 + height * 19)))
+        sheet.write_number(row, 0, self.count, plain)
+        for column, field in enumerate((label, item.sender, item.kind, item.text), 1):
+            sheet.write_string(row, column, field[:32767], plain)
+        sheet.write_string(
+            row, 5, "请核对" if item.review else "", self.alert if item.review else plain
+        )
+        if sheet.write_url(row, 6, "external:" + evidence, link, "查看截图") != 0:
+            raise RuntimeError("写入 Excel 截图链接失败。")
+
+    def finish(self):
+        if self.count:
+            self.sheet.autofilter(2, 0, 3 + (self.count - 1) % SHEET_ROWS, 6)
+
+
+def write_report(
+    folder: Path, group: str, pages: list[Page], reason: str, notify: Callable[[str], None]
+) -> dict:
+    """Write Excel, Markdown and evidence into a fresh per-group directory."""
+    if not pages:
+        raise ValueError("没有可用截图。")
+    folder = Path(folder).resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    xlsx = folder / "聊天记录.xlsx"
+    md = folder / "聊天记录.md"
+    pictures = folder / "图片"
+    if any(path.exists() for path in (xlsx, md, pictures)):
+        raise FileExistsError("导出目录中已有同名记录，请选择新的文件夹。")
+    notify("正在加载本地文字识别模型")
+    ocr = Recognizer()
+    date = datetime.fromtimestamp(Path(pages[0][0]).stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+    context = f"采集于 {date}，共 {len(pages)} 屏。{reason.rstrip('。')}。\n时间沿用微信的分组标记，文字与昵称由本地 OCR 识别，可能有错漏。请保留同目录的「图片」文件夹。"
+    options = {"constant_memory": True, "strings_to_formulas": False, "strings_to_urls": False}
+    with tempfile.TemporaryDirectory(dir=folder, prefix="整理中-") as temp:
+        staging = Path(temp)
+        (staging / pictures.name).mkdir()
+        options["tmpdir"] = temp
+        label = "未显示时间"
+        with (
+            (staging / md.name).open("w", encoding="utf-8-sig") as doc,
+            xlsxwriter.Workbook(str(staging / xlsx.name), options) as book,
+        ):
+            table = Spreadsheet(book, f"{group} · 聊天记录", context)
+            doc.write(f"# {_escape(group)} · 聊天记录\n\n{_escape(context)}\n\n")
+            for number, block in enumerate(_blocks(pages, notify), 1):
+                path = f"图片/{number:06d}.png"
+                image = Image.fromarray(block.pixels)
+                image.save(staging / path, compress_level=3)
+                item = _read(block, ocr)
+                if item.kind == "时间":
+                    label = item.text
+                    doc.write(f"## {_escape(label)}　[时间截图]({path})\n\n")
+                    continue
+                table.append(item, label, path)
+                review = "　〔请核对〕" if item.review else ""
+                doc.write(
+                    f"**{_escape(item.sender)}**　{_escape(item.text)}{review}　[原图]({path})\n\n"
+                )
+                if item.kind in ("边界片段", "图文或其他"):
+                    doc.write(f"![消息 {table.count}]({path})\n\n")
+            if not table.count:
+                with Image.open(pages[0][0]) as screen:
+                    screen.crop(CHAT_BOX).save(staging / "图片/画面.png")
+                doc.write("未识别到消息。 [查看聊天画面](图片/画面.png)\n")
+                table.sheet.write_url(
+                    3, 6, "external:图片/画面.png", table.styles[0][1], "查看画面"
+                )
+            table.finish()
+        for destination in (pictures, md, xlsx):
+            (staging / destination.name).rename(destination)
+    return {"rows": table.count, "xlsx": str(xlsx), "md": str(md)}
