@@ -272,7 +272,18 @@ class Worker(QThread):
         self.job = job
         self.stop = threading.Event()
         self.decision = threading.Event()
+        self.chat_decision = threading.Event()
+        self.chat_approved = False
         self.key = ""
+
+    def confirm_chat(self, name):
+        self.chat_approved = False
+        self.chat_decision.clear()
+        self.event.emit("confirm_chat", name, "")
+        while not self.chat_decision.wait(0.2):
+            if self.stop.is_set():
+                return False
+        return self.chat_approved and not self.stop.is_set()
 
     def approve_image(self, png):
         self.preview.emit(png)
@@ -293,6 +304,8 @@ class Worker(QThread):
                 if self.job is None:
                     self.event.emit("device", "", phone.connect())
                 else:
+                    phone.confirm_chat = self.confirm_chat
+                    phone.batch_targets = self.job.groups
                     run_job(self.job, phone, self.stop, self.event.emit, approve_image=self.approve_image)
         except InterruptedError:
             self.event.emit("end", "", "已停止")
@@ -741,6 +754,28 @@ class Window(QWidget):
             if worker:
                 worker.decision.set()
 
+    def confirm_chat(self, name):
+        worker = self.worker
+        if not worker:
+            return
+        try:
+            if worker.stop.is_set():
+                return
+            box = QMessageBox(self)
+            box.setWindowTitle("确认当前群聊")
+            box.setTextFormat(Qt.PlainText)
+            box.setText(f"请看手机，当前打开的是「{name}」吗？")
+            box.setInformativeText("助手没能从标题认出这个群。继续后，聊天记录将保存在该群名下。")
+            proceed = box.addButton("是，继续导出", QMessageBox.AcceptRole)
+            skip = box.addButton("跳过此群", QMessageBox.RejectRole)
+            box.setDefaultButton(skip)
+            box.setEscapeButton(skip)
+            box.exec()
+            worker.chat_approved = box.clickedButton() is proceed
+            box.deleteLater()
+        finally:
+            worker.chat_decision.set()
+
     def start_batch(self):
         if self.worker:
             return
@@ -811,6 +846,8 @@ class Window(QWidget):
                 self.set_detail("只读取当前一屏，请保持微信在前台。")
             else:
                 self.set_detail("请在手机上打开微信，选好群聊后开始导出。")
+        elif event == "confirm_chat":
+            self.confirm_chat(name)
         elif event in ("cancelled", "upload"):
             self.status.setText(text)
             self.set_detail("仅在确认后上传预览图，不会自动提交其他屏幕。")
