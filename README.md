@@ -15,7 +15,7 @@
 
 1. 在「导出设置」右上方点「华数 API Key 设置」，粘贴从 [华数网关](https://token.wasu.cn/) 获取的独立密钥。配置时无需连接手机。
 2. 「测试连接」只向 `https://token.wasu.cn/v1/models` 查询是否列出 `deepseek-v4.1-flash`。此操作不提交聊天截图，不验证余额或实际读图效果。
-3. 点击「保存」将密钥明文保存在 `~/Library/Application Support/WeChatGroupExport/credentials/wasu.key`，目录权限为 700，文件权限为 600。密钥不会写入系统钥匙串。请勿共享这个文件或其备份。再次输入并保存即可替换，「清除」只删除这个应用的华数密钥。应用不会把密钥写入群名清单或导出文件。
+3. 点击「保存」将密钥明文写入当前用户的本地文件。Mac 路径为 `~/Library/Application Support/WeChatGroupExport/credentials/wasu.key`，目录权限为 700，文件权限为 600。Windows 路径为 `%LOCALAPPDATA%\WeChatGroupExport\credentials\wasu.key`，仅授权当前用户访问。密钥不会写入系统钥匙串。请勿共享这个文件或其备份。再次输入并保存即可替换，「清除」只删除这个应用的华数密钥。应用不会把密钥写入群名清单或导出文件。
 4. 打开手机微信群后点「DeepSeek 读屏…」。确认预览图后才会调用 `https://token.wasu.cn/v1/chat/completions`。预览页可输入仅使用一次的临时密钥，其优先级高于本地文件。没有保存密钥时可以通过环境变量 `WASU_API_KEY` 配置。不会读取或发送 DeepSeek 官方密钥。
 
 **付费和隐私**　每次确认只上传预览的单张聊天区截图，可能包含头像、昵称及聊天内容，按华数 API 用量计费。请只上传有权处理的内容，取消不会上传。结果中的所有行均需与同一张截图核对。批量导出和「仅导出当前屏」不调用云端服务。
@@ -63,7 +63,9 @@ python3.12 -m venv .venv
 
 准备 Windows 10 或 11 x64、Python 3.12 x64、Windows 简体中文 OCR 组件以及 [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools)。将 `adb.exe` 所在目录加入 PATH，或设置 `ANDROID_SDK_ROOT` 指向 SDK 根目录。
 
-在 PowerShell 中进入仓库目录，依次运行以下命令。
+测试包可以直接运行 `WeChatGroupExporter.exe`。在「导出设置」里打开「华数 API Key 设置」，输入自己的密钥即可测试连接、保存、更换和清除。打开本地历史不需要密钥或手机。Windows 版与 Mac 版的密钥分开保存在各自的电脑上。
+
+从源码启动时，在 PowerShell 中进入仓库目录，依次运行以下命令。
 
 ```powershell
 py -3.12 -m venv .venv
@@ -130,4 +132,4 @@ py -3.12 -m venv .venv
 
 点击右侧「工单预览」可以在没有连接手机的情况下导入聊天。首页左侧「识别历史」列出群名、时间、工单数量和待核实数量。点击一行在同一窗口打开详情，点击「返回」回到列表。详情中，左侧是聊天记录，右侧可以编辑、确认、撤销确认或删除工单。更改自动保存在本机，已确认工单修改后会重新变成待核实。不入库，不派单。
 
-选「识别新对话」可粘贴对话或导入聊天记录表。核对客户群名和正文中的个人信息后，点击「付费识别」。华数模型仅接收消息、时间和发言人代号。查看和核对历史不会再次请求模型。Windows 下可通过环境变量 `WASU_API_KEY` 配置工单识别。详见[工单核对与本地存储说明](work_orders/README.md)。
+选「识别新对话」可粘贴对话或导入聊天记录表。核对客户群名和正文中的个人信息后，点击「付费识别」。华数模型仅接收消息、时间和发言人代号。查看和核对历史不会再次请求模型。未保存密钥时也可通过环境变量 `WASU_API_KEY` 配置工单识别。详见[工单核对与本地存储说明](work_orders/README.md)。

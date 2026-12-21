@@ -505,7 +505,7 @@ class Window(QWidget):
         heading.addWidget(label("导出设置", "section"))
         heading.addStretch()
         self.key_settings = button("华数 API Key 设置", self.configure_key, "link")
-        self.key_settings.setVisible(sys.platform == "darwin")
+        self.key_settings.setVisible(sys.platform in ("darwin", "win32"))
         heading.addWidget(self.key_settings)
         right.addWidget(label("每个群的采集范围", "key"))
         self.all_pages = QRadioButton("全部可加载记录")

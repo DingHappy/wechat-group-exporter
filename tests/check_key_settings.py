@@ -40,7 +40,7 @@ if __name__ == "__main__":
         win = Window(Path(tmp) / "groups.json")
         win.setAttribute(Qt.WA_DontShowOnScreen)
         win.show()
-        assert win.key_settings.isEnabled()
+        assert win.key_settings.isVisible() and win.key_settings.isEnabled()
         dialog = KeyDialog(win)
         assert not dialog.secret.text() and not dialog.check.isEnabled()
         assert not dialog.save.isEnabled() and not dialog.remove.isEnabled()

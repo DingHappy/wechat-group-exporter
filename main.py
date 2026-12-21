@@ -54,6 +54,46 @@ def offline_test(app):
     return 0
 
 
+def key_settings_test(app):
+    """Exercise the actual bundled UI and private file without network or user data."""
+    import secrets
+    from tempfile import TemporaryDirectory
+
+    import api_key
+    from ui import KeyDialog
+
+    previous = api_key.KEY_FILE
+    try:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api_key.KEY_FILE = root / "credentials" / "sample.key"
+            settings = root / "groups.json"
+            host = Window(settings)
+            host.setAttribute(Qt.WA_DontShowOnScreen)
+            host.show()
+            app.processEvents()
+            assert host.key_settings.isVisible()
+            for _ in range(2):
+                value = secrets.token_hex(24)
+                dlg = KeyDialog(host)
+                assert not dlg.secret.text()
+                dlg.secret.setText(value)
+                dlg.save.click()
+                assert dlg.result() == dlg.DialogCode.Accepted, dlg.note.text()
+                assert not dlg.secret.text()
+                assert api_key.configured_key() == value
+                assert value not in settings.read_text(encoding="utf-8")
+            again = KeyDialog(host)
+            assert again.saved and again.check.isEnabled() and not again.secret.text()
+            again.reject()
+            api_key.clear_key()
+            assert not api_key.has_saved_key()
+            host.close()
+    finally:
+        api_key.KEY_FILE = previous
+    return 0
+
+
 def application():
     app = QApplication(sys.argv)
     app.setApplicationName("WeChatGroupExport")
@@ -77,6 +117,8 @@ def main():
         raise FileNotFoundError("缺少中文识别模型，请在项目目录运行 python prepare_model.py 。")
     if sys.argv[1:] == ["--self-test"]:
         return offline_test(app)
+    if sys.argv[1:] == ["--test-key-settings"]:
+        return key_settings_test(app)
     if sys.argv[1:] == ["--test-order-preview"]:
         from ui import OrderDialog
         from tempfile import TemporaryDirectory
@@ -148,7 +190,7 @@ def main():
     area = window.screen().availableGeometry()
     window.resize(min(window.width(), area.width() - 20), min(window.height(), area.height() - 50))
     window.show()
-    if sys.platform == "darwin" and "--api-key-settings" in sys.argv:
+    if sys.platform in ("darwin", "win32") and "--api-key-settings" in sys.argv:
         QTimer.singleShot(0, window.configure_key)
     if "--order-preview" in sys.argv:
         QTimer.singleShot(0, window.preview_orders)
@@ -159,7 +201,7 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as exc:
-        if sys.argv[1:] in (["--self-test"], ["--test-order-preview"]):
+        if sys.argv[1:] in (["--self-test"], ["--test-order-preview"], ["--test-key-settings"]):
             import traceback
 
             if sys.stderr:
