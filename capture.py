@@ -13,6 +13,12 @@ CHAT_BOTTOM = 2278
 CHAT_WIDTH = 1124
 HEIGHT = CHAT_BOTTOM - CHAT_TOP
 
+# An Android swipe can coast well beyond the requested distance. Leave
+# roughly half the viewport as overlap even when the list keeps moving.
+HISTORY_STEP = 555
+HISTORY_DURATION_MS = 765
+HISTORY_SETTLE_SECONDS = 1.30
+
 
 def pixels(image):
     return np.asarray(image)[CHAT_TOP:CHAT_BOTTOM, :CHAT_WIDTH]
@@ -54,11 +60,40 @@ def _rescaled_offset(first, second):
     return None
 
 
-def offset(older, newer):
-    """Positive displacement toward history, negative past the last anchor."""
+def _motion_mask(first, second):
+    """Locate local animation in two captures taken without a swipe."""
+    tile = 24
+    # Measure only meaningful changes and cover the edges of moving stickers.
+    changed = np.max(np.abs(first.astype(np.int16) - second), axis=2) > 8
+    padded = np.pad(changed, ((0, -HEIGHT % tile), (0, -CHAT_WIDTH % tile)))
+    cells = padded.reshape(padded.shape[0] // tile, tile, -1, tile).sum(axis=(1, 3)) > 6
+    if not cells.any():
+        return None
+    h, w = cells.shape
+    around = np.pad(cells, 1)
+    expanded = np.logical_or.reduce([
+        around[y:y+h, x:x+w] for y in range(3) for x in range(3)
+    ])
+    if expanded.mean() > 0.30:
+        # The whole list may still be moving. Don't hide a change of page.
+        return None
+    return expanded.repeat(tile, axis=0).repeat(tile, axis=1)[:HEIGHT, :CHAT_WIDTH]
+
+
+def offset(older, newer, *, stationary=None):
+    """Positive displacement toward history, negative past the last anchor.
+
+    A stationary sample is an extra frame at the *older* position. It can
+    identify animation, but must never replace evidence of a unique overlap.
+    """
     first, second = pixels(older), pixels(newer)
     if older.info.get("rescaled") or newer.info.get("rescaled"):
         return _rescaled_offset(first, second)
+    moving = None
+    if stationary is not None:
+        moving = _motion_mask(first, pixels(stationary))
+        if moving is None:
+            return None
     left, right = signatures(first), signatures(second)
     votes = Counter(
         i - j
@@ -73,12 +108,28 @@ def offset(older, newer):
             continue
         a = first[max(0, shift) : HEIGHT + min(0, shift), 25:1110:3]
         b = second[max(0, -shift) : HEIGHT - max(0, shift), 25:1110:3]
+        if moving is not None:
+            # Keep the avatar and text outside the animation as anchors.
+            # Static row signatures alone must support the proposed shift.
+            overlap = moving[max(0, shift) : HEIGHT + min(0, shift), 25:1110:3]
+            if votes_for_shift < 60 or overlap.mean() > 0.40:
+                continue
+            stable_rows = ~overlap.any(axis=1)
+            if stable_rows.sum() < 160:
+                continue
+            matching = stable_rows & (np.ptp(a[:, 47:320, 0], axis=1) > 20)
+            matching &= np.all(a[:, 47:320] == b[:, 47:320], axis=(1, 2))
+            if matching.sum() < 60:
+                continue
+            a, b = a[~overlap], b[~overlap]
         difference = np.count_nonzero(a != b)
         error = difference / a.size
         ink = np.count_nonzero((a != 237) | (b != 237))
         ink_error = difference / max(1, ink)
         if error < 0.009 or (error < 0.11 and ink_error < 0.26 and votes_for_shift >= 30):
             candidates.append((ink_error, -votes_for_shift, shift))
+    if moving is not None:
+        return candidates[0][2] if len(candidates) == 1 else None
     if not candidates:
         if np.mean(first[::2, ::3] == second[::2, ::3]) > 0.999:
             return 0
@@ -108,8 +159,16 @@ def latest(phone, start, stop, tell):
     current = start
     while not stop.is_set():
         after = slide(phone, stop, -1050, 505, 0.69)
-        if same_page(after, current) or offset(after, current) == 0:
+        if same_page(after, current):
             return after
+        shift = offset(after, current)
+        if shift == 0:
+            return after
+        if shift is None and np.mean(pixels(after)[::4, ::4] == pixels(current)[::4, ::4]) > 0.8:
+            settled = phone.frame()
+            if offset(settled, current, stationary=after) == 0:
+                return settled
+            after = settled
         current = after
     raise InterruptedError("已停止")
 
@@ -127,6 +186,23 @@ def add_page(image, shift, folder, pages):
         log.write(json.dumps([file.name, shift]) + "\n")
 
 
+def _realign(phone, stop, current, sample, tell):
+    """Retry in place before making a smaller corrective swipe."""
+    for delay in (0.48, 0.32):
+        if stop.wait(delay):
+            raise InterruptedError("已停止")
+        picture = phone.frame()
+        shift = offset(picture, current)
+        if shift is not None:
+            return picture, shift
+        shift = offset(picture, current, stationary=sample)
+        if shift is not None:
+            tell("已根据静止区域对齐，保留原始画面")
+            return picture, shift
+        sample = picture
+    return sample, None
+
+
 def collect(phone, name, limit, folder, pages, stop, tell):
     tell("正在核对群名")
     start = phone.open_group(name)
@@ -134,30 +210,33 @@ def collect(phone, name, limit, folder, pages, stop, tell):
     add_page(current, 0, folder, pages)
     tell("已采集 1 屏")
     still_count = 0
-    step = 755
+    step = HISTORY_STEP
     while limit == 0 or len(pages) < limit:
         picture = slide(
-            phone, stop, step if not still_count else 585, delay=0.52 if not still_count else 1.1
+            phone, stop, step, duration=HISTORY_DURATION_MS,
+            delay=HISTORY_SETTLE_SECONDS,
         )
         shift = offset(picture, current)
         if shift is None or shift < 0:
             tell(f"第 {len(pages)} 屏后正在重新对齐")
-            if stop.wait(0.85):
-                raise InterruptedError("已停止")
-            picture = phone.frame()
-            shift = offset(picture, current)
+            picture, shift = _realign(phone, stop, current, picture, tell)
             # A late-loading image or a fling may push the anchor offscreen.
             for delta in (-350, -325, -250):
                 if shift is not None:
                     break
-                picture = slide(phone, stop, delta, 560)
+                picture = slide(phone, stop, delta, 560, delay=HISTORY_SETTLE_SECONDS)
                 shift = offset(picture, current)
+                if shift is None:
+                    picture, shift = _realign(phone, stop, current, picture, tell)
             if shift is not None and shift < 0:
-                picture = slide(phone, stop, min(640, -shift + 150), 650)
+                picture = slide(
+                    phone, stop, min(HISTORY_STEP, -shift + 150),
+                    duration=HISTORY_DURATION_MS, delay=HISTORY_SETTLE_SECONDS,
+                )
                 shift = offset(picture, current)
             if shift is None or shift < 0:
-                raise RuntimeError("相邻页面无法可靠对齐，已保留连续部分。")
-            step = 545
+                raise RuntimeError("相邻画面无法可靠对齐，已保留连续部分。请保持画面稳定后重试。")
+            step = 415
         if shift == 0:
             still_count += 1
             if still_count >= 3:
@@ -167,5 +246,5 @@ def collect(phone, name, limit, folder, pages, stop, tell):
         add_page(picture, shift, folder, pages)
         current = picture
         tell(f"已采集 {len(pages)} 屏")
-        step = min(755, step + 40)
+        step = min(HISTORY_STEP, step + 35)
     return f"已按设定采集最近 {len(pages)} 屏。"

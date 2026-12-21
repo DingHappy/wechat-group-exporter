@@ -134,7 +134,7 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None):
                         raise
                     part = True
                     problem = explain(exc)
-                    reason = f"{problem}。已导出此前对齐的 {len(pages)} 屏。"
+                    reason = f"{problem.rstrip('。')}。已导出此前对齐的 {len(pages)} 屏。"
                 tell(f"正在整理 {len(pages)} 屏")
                 result_folder.mkdir(mode=0o700)
                 report = writer(result_folder, group, pages, reason, tell)

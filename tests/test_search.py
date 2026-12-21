@@ -160,6 +160,23 @@ class NavigationTests(unittest.TestCase):
                     self.assertIs(phone.open_group(NAME), phone.screen)
                     self.assertFalse(phone.taps)
 
+    def test_title_decoration_can_change_but_not_customer_or_toolbar(self):
+        phone = SimulatedPhone([SECTION, COLLAPSED])
+        phone._search(NAME)
+        phone.heading[0] = ("模拟项目…护-A4035", 8, 16, 630, 80)
+        ImageDraw.Draw(phone.screen).rectangle(TITLE, fill="#e8e8e8")
+        self.assertIs(phone.frame(), phone.screen)
+        phone.heading[0] = ("模拟项目…护-A4036", 8, 16, 630, 80)
+        ImageDraw.Draw(phone.screen).rectangle(TITLE, fill="#eaeaea")
+        with self.assertRaisesRegex(RuntimeError, "已暂停"):
+            phone.frame()
+        self.assertFalse(phone._activity)
+        phone = SimulatedPhone([SECTION, COLLAPSED])
+        phone._search(NAME)
+        ImageDraw.Draw(phone.screen).rectangle(TOOLS, fill="white")
+        with self.assertRaisesRegex(RuntimeError, "已暂停"):
+            phone.frame()
+
     def test_full_name_does_not_need_member_count(self):
         phone = SimulatedPhone([SECTION, COLLAPSED], NAME, "")
         self.assertIs(phone._search(NAME), phone.screen)

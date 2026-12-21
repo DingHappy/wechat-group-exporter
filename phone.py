@@ -173,6 +173,7 @@ class Phone:
         self.batch_targets: tuple[str, ...] = ()
         self._activity = ""
         self._title = None
+        self._target = ""
         self._tools = None
         self.screen_size = None
 
@@ -313,13 +314,14 @@ class Phone:
     def _has_toolbar(image: Image.Image) -> bool:
         return np.count_nonzero(np.asarray(image.crop(TOOLS))[:, :, 0] < 100) >= 80
 
-    def _attach(self, image: Image.Image, activity: str) -> Image.Image:
+    def _attach(self, image: Image.Image, activity: str, target: str = "") -> Image.Image:
         self._require(activity)
         if not self._has_toolbar(image):
             raise RuntimeError("未找到微信底部工具栏，请收起手机键盘或表情面板。")
         self._title = np.asarray(image.crop(TITLE))
         self._tools = np.asarray(image.crop(TOOLS))
         self._activity = activity
+        self._target = target
         return image
 
     def _find_result(self, name: str) -> tuple[int, int] | None:
@@ -418,7 +420,7 @@ class Phone:
             activity = self._focus()
             image = self._capture(activity) if activity in (MAIN, CHAT) else None
             if image is not None and self.verify_title(image, name):
-                return self._attach(image, activity)
+                return self._attach(image, activity, name)
         if image is None or not self._has_toolbar(image):
             raise RuntimeError("未进入可导出的聊天页面。" + RETRY)
         # When OCR cannot establish a match, the operator can identify this
@@ -462,7 +464,7 @@ class Phone:
                 ):
                     return self._search(name)
                 if any(self._matches_target(text, name) for text in headings):
-                    return self._attach(image, activity)
+                    return self._attach(image, activity, name)
                 if activity == MAIN:
                     if not any(re.fullmatch(r".+\([1-9][0-9]*人?\)", text) for text in headings):
                         raise RuntimeError("请先回到微信消息列表，或直接进入目标群。")
@@ -474,13 +476,22 @@ class Phone:
     def frame(self) -> Image.Image:
         if self._title is None or not self._activity:
             raise RuntimeError("请先核对并打开目标群。")
-        image = self._capture(self._activity)
-        title = np.asarray(image.crop(TITLE))
-        toolbar = np.asarray(image.crop(TOOLS))
-        if not np.array_equal(title, self._title) or np.mean(toolbar != self._tools) > 0.04:
-            self._activity = ""
-            raise RuntimeError("聊天标题或工具栏已变化，已暂停采集。")
-        return image
+        for attempt in range(2):
+            image = self._capture(self._activity)
+            title = np.asarray(image.crop(TITLE))
+            toolbar = np.asarray(image.crop(TOOLS))
+            if np.mean(toolbar != self._tools) <= 0.04:
+                if np.array_equal(title, self._title):
+                    return image
+                # A badge or title animation can change a few pixels. Confirm
+                # the same named group again before accepting a new baseline.
+                if attempt and self._target and self.verify_title(image, self._target):
+                    self._title = title
+                    return image
+            if not attempt:
+                self._wait(0.65)
+        self._activity = ""
+        raise RuntimeError("聊天标题或工具栏已变化，已暂停采集。")
 
     def swipe(self, delta: int, duration: int) -> None:
         self._wait()
