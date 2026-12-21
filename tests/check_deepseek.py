@@ -69,6 +69,14 @@ def test_window():
             {"kind": "文字", "sender": "我", "text": "收到"},
         ])
 
+        assert not any("读屏" in b.text() for b in w.findChildren(QPushButton))
+        assert w.recognition.currentData() is False
+        with patch.object(w, "launch") as start:
+            w.snapshot.click()
+            job = start.call_args.args[0]
+            assert job.current_only and not job.deepseek
+        w.recognition.setCurrentIndex(1)
+
         def launch(approve):
             def answer():
                 dialog = app.activeModalWidget()
@@ -87,7 +95,7 @@ def test_window():
                 confirm = next(b for b in dialog.findChildren(QPushButton) if "上传" in b.text())
                 confirm.click()
 
-            w.cloud.click()
+            w.snapshot.click()
             assert w.worker is not None
             QTimer.singleShot(20, answer)
             deadline = time.monotonic() + 12
@@ -128,11 +136,7 @@ def test_window():
         launch(True)
         assert read_key.call_count == 1 and conn.request.call_count == 2
         assert conn.request.call_args.kwargs["headers"]["Authorization"] == "Bearer test-saved"
-        assert w.recognition.currentData() is False
-        w.recognition.setCurrentIndex(1)
-        with patch.object(w, "launch") as start:
-            w.snapshot.click()
-            assert start.call_args.args[0].current_only and start.call_args.args[0].deepseek
+        assert w.recognition.currentData() is True
         w.editor.setPlainText("第一模拟群\n第二模拟群")
         w.limit.setValue(3)
         confirmations = []

@@ -490,9 +490,6 @@ class Window(QWidget):
         self.snapshot = button("仅导出当前屏", self.save_current, "soft")
         self.snapshot.setToolTip("先在手机中打开目标群。只读取当前一屏，不切群、不翻页。")
         line.addWidget(self.snapshot)
-        self.cloud = button("DeepSeek 读屏…", lambda: self.save_current(deepseek=True))
-        self.cloud.setToolTip("预览后可按次上传当前群聊截图至华数 token.wasu.cn，按 API 用量计费。")
-        line.addWidget(self.cloud)
 
     def build_groups(self, left):
         title = row(left)
@@ -816,10 +813,9 @@ class Window(QWidget):
             self.set_detail("选择华数识别时会使用本地配置文件中的密钥。")
         dialog.deleteLater()
 
-    def save_current(self, *, deepseek=None):
-        if deepseek is None:
-            deepseek = self.recognition.currentData()
-        self.launch(Job((), Path(self.path.text()), 1, current_only=True, deepseek=deepseek))
+    def save_current(self):
+        self.launch(Job((), Path(self.path.text()), 1, current_only=True,
+                        deepseek=self.recognition.currentData()))
 
     def approve_image(self, preview):
         worker = self.worker
@@ -869,8 +865,8 @@ class Window(QWidget):
 
     def busy(self, value):
         self.history_list.setEnabled(not value)
-        for w in [self.editor, self.browse, self.detect, self.snapshot, self.cloud, self.key_settings, self.order_preview,
-                  self.all_pages, self.limited, self.recognition]:
+        for w in [self.editor, self.browse, self.detect, self.snapshot, self.key_settings,
+                  self.order_preview, self.all_pages, self.limited, self.recognition]:
             w.setEnabled(not value)
         self.all_button.setEnabled(not value and bool(self.entries))
         self.limit.setEnabled(not value and self.limited.isChecked())
