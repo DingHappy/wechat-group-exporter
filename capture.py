@@ -203,12 +203,15 @@ def _realign(phone, stop, current, sample, tell):
     return sample, None
 
 
-def collect(phone, name, limit, folder, pages, stop, tell):
+def collect(phone, name, limit, folder, pages, stop, tell, *, day_filter=None):
     tell("正在核对群名")
     start = phone.open_group(name)
     current = latest(phone, start, stop, tell)
     add_page(current, 0, folder, pages)
     tell("已采集 1 屏")
+    if day_filter and day_filter.observe(current, 0):
+        return "已翻到更早日期。"
+
     still_count = 0
     step = HISTORY_STEP
     while limit == 0 or len(pages) < limit:
@@ -246,5 +249,7 @@ def collect(phone, name, limit, folder, pages, stop, tell):
         add_page(picture, shift, folder, pages)
         current = picture
         tell(f"已采集 {len(pages)} 屏")
+        if day_filter and day_filter.observe(picture, shift):
+            return "已翻到更早日期。"
         step = min(HISTORY_STEP, step + 35)
     return f"已按设定采集最近 {len(pages)} 屏。"

@@ -471,7 +471,8 @@ class Window(QWidget):
         state = {
             "groups": [[name, entry.check.isChecked()] for name, entry in self.entries.items()],
             "destination": self.path.text(),
-            "limit": self.limit.value() if self.limited.isChecked() else 0,
+            "limit": 0 if self.all_pages.isChecked() else self.limit.value(),
+            "today_only": self.today.isChecked(),
         }
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -639,18 +640,21 @@ class Window(QWidget):
         engine.addWidget(self.recognition, 1)
         rule(right)
         right.addWidget(label("每个群的采集范围", "key"))
-        self.all_pages = QRadioButton("全部可加载记录")
+        self.all_pages = QRadioButton("全部记录")
+        self.all_pages.setToolTip("全部可加载记录")
+        self.today = QRadioButton("当日")
+        self.today.setToolTip("按手机日期筛选，从微信居中的首个纯时间标记（如 08:16）开始保留。")
         self.limited = QRadioButton("最近")
         self.options = QButtonGroup(self)
-        self.options.addButton(self.all_pages)
-        self.options.addButton(self.limited)
-        size = row(right, 8)
-        size.addWidget(self.all_pages)
-        size.addStretch()
-        size.addWidget(self.limited)
+        size = row(right, 6)
+        for option in (self.all_pages, self.today, self.limited):
+            self.options.addButton(option)
+            size.addWidget(option)
+            if option is not self.limited:
+                size.addStretch()
         self.limit = QSpinBox()
         self.limit.setRange(1, 99999)
-        self.limit.setFixedWidth(90)
+        self.limit.setFixedWidth(72)
         self.limit.setButtonSymbols(QSpinBox.NoButtons)
         self.limit.setAlignment(Qt.AlignCenter)
         self.limit.setToolTip("输入每群最多采集的屏数，或用上下键调整")
@@ -659,8 +663,11 @@ class Window(QWidget):
             limit = 0
         self.limit.setValue(limit or 30)
         self.limited.toggled.connect(self.limit.setEnabled)
-        self.limit.setEnabled(bool(limit))
-        (self.limited if limit else self.all_pages).setChecked(True)
+        if self.state.get("today_only") is True:
+            self.today.setChecked(True)
+        else:
+            (self.limited if limit else self.all_pages).setChecked(True)
+        self.limit.setEnabled(self.limited.isChecked())
         size.addWidget(self.limit)
         size.addWidget(label("屏", "key"))
         rule(right)
@@ -692,12 +699,19 @@ class Window(QWidget):
         self.engine_tip.setWordWrap(True)
         self.engine_tip.setMinimumHeight(58)
         right.addWidget(self.engine_tip)
+        self.today.toggled.connect(self.update_engine)
         self.recognition.currentIndexChanged.connect(self.update_engine)
         self.update_engine()
 
     def update_engine(self):
         cloud = self.recognition.currentData()
         self.recognition.setToolTip(self.recognition.currentText())
+        if self.today.isChecked():
+            self.engine_tip.setText(
+                "按微信居中的时间（如 08:16）筛选当日消息。"
+                + ("确认预览后上传华数，按用量计费。" if cloud else "找不到当日时间标记时跳过。")
+            )
+            return
         self.engine_tip.setText(
             "每群采集完先预览，确认后上传至华数识别并生成文件。按用量计费。"
             if cloud else
@@ -877,7 +891,7 @@ class Window(QWidget):
 
     def save_current(self):
         self.launch(Job((), Path(self.path.text()), 1, current_only=True,
-                        deepseek=self.recognition.currentData()))
+                        deepseek=self.recognition.currentData(), today_only=self.today.isChecked()))
 
     def approve_image(self, preview):
         worker = self.worker
@@ -922,6 +936,7 @@ class Window(QWidget):
                 Path(self.path.text()),
                 self.limit.value() if self.limited.isChecked() else 0,
                 deepseek=self.recognition.currentData(),
+                today_only=self.today.isChecked(),
             )
             self.launch(job)
 
@@ -929,7 +944,7 @@ class Window(QWidget):
         self.history_list.setEnabled(not value)
         self.exports_list.setEnabled(not value)
         for w in [self.editor, self.browse, self.detect, self.snapshot, self.key_settings,
-                  self.order_preview, self.all_pages, self.limited, self.recognition]:
+                  self.order_preview, self.all_pages, self.today, self.limited, self.recognition]:
             w.setEnabled(not value)
         self.all_button.setEnabled(not value and bool(self.entries))
         self.limit.setEnabled(not value and self.limited.isChecked())
@@ -950,6 +965,7 @@ class Window(QWidget):
         self.busy(True)
         self.messages = []
         self.finished_groups = 0
+        self.empty_groups = 0
         self.success = 0
         self.partial = 0
         self.failed = False
@@ -988,6 +1004,11 @@ class Window(QWidget):
         elif event in ("cancelled", "upload"):
             self.status.setText(text)
             self.set_detail("仅在确认后上传预览图，不会自动提交其他屏幕。")
+        elif event == "progress_day":
+            self.set_detail(text)
+        elif event == "no_today":
+            self.status.setText("当前屏未识别到当日消息")
+            self.set_detail(text)
         elif event == "snapshot":
             self.success = 1
             self.status.setText("当前屏已导出，请核对原图")
@@ -1013,19 +1034,30 @@ class Window(QWidget):
             self.scroller.ensureWidgetVisible(self.entries[name])
             self.set_detail(text)
             self.status.setToolTip(name)
-        elif event in ("saved", "partial", "error", "stopped"):
+        elif event in ("saved", "partial", "error", "stopped", "empty"):
             self.finished_groups += 1
+            if event == "empty":
+                self.empty_groups += 1
             if event == "saved":
                 self.success += 1
             if event == "partial":
                 self.partial += 1
             if event in ("partial", "error"):
                 self.messages.append(name + "　" + text)
-            self.entries[name].show_state(text, "good" if event == "saved" else "bad")
+            role = {"saved": "good", "empty": "small"}.get(event, "bad")
+            self.entries[name].show_state(text, role)
             self.progress.setRange(0, len(self.worker.job.groups))
             self.progress.setValue(self.finished_groups)
         elif event == "end":
-            self.status.setText(f"{text}  ·  已导出 {self.success} 群，部分保存 {self.partial} 群")
+            summary = f"{text}  ·  已导出 {self.success} 群，部分保存 {self.partial} 群"
+            if self.empty_groups:
+                summary += f"，跳过 {self.empty_groups} 群"
+            self.status.setText(summary)
+            if self.worker.job and self.worker.job.today_only and not (self.success or self.partial):
+                self.batch_folder = None
+                if self.empty_groups == len(self.worker.job.groups) and self.empty_groups:
+                    self.set_detail("未识别到当日时间标记，本次没有保存或上传聊天记录。")
+                    return
             self.set_detail(
                 "点击「导出历史」中的群名查看聊天记录。"
                 if self.success + self.partial

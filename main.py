@@ -32,6 +32,8 @@ def offline_test(app):
         window.add.click()
         app.processEvents()
         assert len(window.selected()) == 2
+        window.today.click()
+        assert window.today.text() == "当日" and not window.limit.isEnabled()
         window.close()
         picture = Image.new("RGB", (1156, 2510), "#ededed")
         brush = ImageDraw.Draw(picture)

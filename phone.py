@@ -9,6 +9,7 @@ import subprocess
 import threading
 import unicodedata
 from collections.abc import Callable, Iterable
+from datetime import date
 
 import numpy as np
 from PIL import Image, ImageOps
@@ -230,6 +231,13 @@ class Phone:
         self.serial = serial
         self._device("get-state")
         return self._shell("getprop", "ro.product.model") or "安卓手机"
+
+    def local_date(self) -> date:
+        """Use the phone's calendar day, which determines WeChat's labels."""
+        try:
+            return date.fromisoformat(self._shell("date +%Y-%m-%d"))
+        except ValueError:
+            raise RuntimeError("无法核对手机日期，请检查手机时间后重试。") from None
 
     def _focus(self) -> str:
         state = self._shell("dumpsys window | grep mCurrentFocus")

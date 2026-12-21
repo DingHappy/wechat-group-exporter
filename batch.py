@@ -19,6 +19,7 @@ class Job:
     limit: int = 0
     current_only: bool = False
     deepseek: bool = False
+    today_only: bool = False
 
 
 def split_names(text):
@@ -123,8 +124,27 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
     if stop.is_set():
         emit("end", "", "已停止")
         return
+    if job.today_only:
+        from day_filter import DayFilter
+        from report import Recognizer
+
+        day = phone.local_date()
+        reader = Recognizer()
+        emit("progress_day", "", f"按手机日期 {day} 筛选微信时间标记")
     if job.current_only:
         group, image = phone.current_group()
+        reason = "仅采集当前可见的一屏"
+        if job.today_only:
+            window = DayFilter(reader)
+            window.observe(image, 0)
+            if day != phone.local_date():
+                raise RuntimeError("采集跨过午夜，请重新导出当日记录。")
+            image = window.crop(image)
+            if image is None:
+                emit("no_today", "", "当前屏未识别到当日时间，未导出。可用「开始导出」向前查找。")
+                return
+            reason = f"仅当日（{day}），从当前屏首个可辨认的时间标记开始"
+
         options = {}
         if job.deepseek:
             from deepseek_vision import transcribe
@@ -145,7 +165,7 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
         pages = []
         with tempfile.TemporaryDirectory(dir=folder, prefix=".pages-") as scratch:
             add_page(image, 0, Path(scratch), pages)
-            report = writer(folder, group, pages, "仅采集当前可见的一屏", lambda _: None, **options)
+            report = writer(folder, group, pages, reason, lambda _: None, **options)
         emit("folder", "", str(folder))
         emit("snapshot", "", f"共 {report['rows']} 条记录，其中 {report['texts']} 条文字消息")
         return report
@@ -163,16 +183,34 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
         problem = ""
         result_folder = group_dir(folder, i, group)
         try:
-            temp = Path(tempfile.mkdtemp(dir=folder, prefix=".pages-"))
+            # Unfiltered day-boundary frames stay in private temporary storage.
+            temp = Path(tempfile.mkdtemp(dir=None if job.today_only else folder, prefix=".pages-"))
             try:
+                window = DayFilter(reader) if job.today_only else None
                 try:
-                    reason = collect(phone, group, job.limit, temp, pages, stop, tell)
+                    if window:
+                        tell("正在向前查找当日首条时间标记")
+                        reason = collect(phone, group, 0, temp, pages, stop, tell, day_filter=window)
+                    else:
+                        reason = collect(phone, group, job.limit, temp, pages, stop, tell)
                 except Exception as exc:
                     if not pages:
                         raise
                     part = True
                     problem = explain(exc)
                     reason = f"{problem.rstrip('。')}。已导出此前对齐的 {len(pages)} 屏。"
+                if window:
+                    if not stop.is_set() and phone.local_date() != day:
+                        raise RuntimeError("手机日期已改变，请重新导出当日记录。")
+                    pages = window.restrict(pages)
+                    if not pages:
+                        shutil.rmtree(temp, ignore_errors=True)
+                        if part:
+                            emit("stopped" if stop.is_set() else "error", group, problem)
+                        else:
+                            emit("empty", group, "未识别到当日消息，已跳过")
+                        continue
+                    reason = f"仅当日（{day}），从首个可辨认的当日时间标记开始。{reason}"
                 tell(f"正在整理 {len(pages)} 屏")
                 result_folder.mkdir(mode=0o700)
                 options = {}
@@ -189,7 +227,7 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
                     tell("正在生成 Excel、Markdown 和对照截图")
                 report = writer(result_folder, group, pages, reason, tell, **options)
             except Exception as exc:
-                if not pages:
+                if job.today_only or not pages:
                     shutil.rmtree(temp, ignore_errors=True)
                     raise
                 # A failed export should still leave recoverable frames.
@@ -211,4 +249,6 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
             emit("stopped", group, "已停止")
         except Exception as exc:
             emit("error", group, explain(exc))
+    if job.today_only and not any(folder.iterdir()):
+        folder.rmdir()
     emit("end", "", "已停止" if stop.is_set() else "任务结束")
