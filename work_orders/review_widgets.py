@@ -259,10 +259,15 @@ def message_view(msg, links, jump):
     right.setSpacing(5)
     line.addLayout(right, 1)
     meta = row(right, 8)
-    meta.addWidget(label(who, "name"))
+    author = label(who, "name")
+    author.setToolTip(who)
+    author.setMaximumWidth(260)
+    meta.addWidget(author)
     if msg["time"]:
         meta.addWidget(label(msg["time"], "meta", True), 1)
     meta.addStretch()
+    if msg.get("review"):
+        meta.addWidget(label("请核对", "pending"))
     if links:
         number, is_source = links[0]
         text = f"{'工单' if is_source else '关联'} {number:02d}"

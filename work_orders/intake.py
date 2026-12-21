@@ -54,35 +54,46 @@ def from_text(text):
     return normalize([{"text": line} for line in text.splitlines() if line.strip()])
 
 
+def read_transcript(path, *, limit=None):
+    """Read original display names locally. Only normalized rows go to work orders."""
+    import openpyxl
+
+    book = openpyxl.load_workbook(path, read_only=True, data_only=True, keep_links=False)
+    try:
+        group = None
+        rows = []
+        for sheet in book.worksheets:
+            values = sheet.iter_rows(max_col=6, values_only=True)
+            title = str(next(values, [None])[0] or "")
+            next(values, None)
+            header = next(values, None)
+            if not header or header[4] != "消息内容":
+                raise ValueError("请选择导出助手生成的聊天记录表。")
+            name = title.removesuffix(" · 聊天记录").strip()
+            if group is not None and group != name:
+                raise ValueError("表格包含不同群聊，请每次只分析一个群。")
+            group = name
+            for r in values:
+                if r[0] and r[4]:
+                    kind = str(r[3] or "")
+                    text = str(r[4])
+                    if kind in ("边界片段", "图文或其他"):
+                        text = f"[{kind}] {text}"
+                    rows.append({"sender": str(r[2] or ""), "text": text,
+                                 "time": str(r[1] or ""), "review": bool(r[5])})
+                    if limit and len(rows) > limit:
+                        raise ValueError("超过 500 条，请按同群分段导出后再预览。")
+        return group or "", rows
+    finally:
+        book.close()
+
+
 def load_chat(path):
     """Return the local customer name and only the selected group's messages."""
     path = Path(path)
     group = ""
     if path.suffix.lower() == ".xlsx":
-        import openpyxl
-
-        book = openpyxl.load_workbook(path, read_only=True, data_only=True)
-        try:
-            rows = []
-            for sheet in book.worksheets:
-                title = str(sheet["A1"].value or "")
-                if sheet["E3"].value != "消息内容":
-                    raise ValueError("请选择导出助手生成的聊天记录表。")
-                name = title.removesuffix(" · 聊天记录").strip()
-                if rows and group != name:
-                    raise ValueError("表格包含不同群聊，请每次只分析一个群。")
-                group = name
-                for r in sheet.iter_rows(min_row=4, max_col=5, values_only=True):
-                    if r[0] and r[4]:
-                        kind = str(r[3] or "")
-                        text = str(r[4])
-                        if kind in ("边界片段", "图文或其他"):
-                            text = f"[{kind}] {text}"
-                        rows.append({"sender": r[2], "text": text, "time": r[1]})
-                        if len(rows) > 500:
-                            raise ValueError("超过 500 条，请按同群分段导出后再预览。")
-        finally:
-            book.close()
+        group, rows = read_transcript(path, limit=500)
     elif path.suffix.lower() == ".txt":
         return "", from_text(path.read_text(encoding="utf-8-sig"))
     else:

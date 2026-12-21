@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from chat_history import exports
 from work_orders import intake
 from work_orders.review_store import CONFIRMED, FILENAME, Review, history
 from work_orders.review_widgets import (
@@ -663,16 +664,24 @@ class HistoryList(ScrollList):
         self.items = []
         self.setMinimumHeight(76)
 
-    def refresh(self, destination):
-        entries, failures = history(destination)
+    def refresh(self, destination, *, chats=False):
+        entries, failures = exports(destination) if chats else history(destination)
         self.reset()
         self.items = []
-        for stamp, path, name, total, pending in entries:
-            summary = f"{stamp:%Y-%m-%d %H:%M}    ·    {total} 张工单"
-            status = f"{pending} 张待核实" if pending else ("全部已确认" if total else "无工单")
-            tile = button("", lambda p=path: self.requested.emit(str(p.parent)), "historyRow")
-            tile.setAccessibleName(f"{name}  {summary}  {status}，查看工单")
-            tile.setToolTip(f"{name}\n{summary}  {status}")
+        action = "查看聊天" if chats else "查看工单"
+        for stamp, path, name, total, detail in entries:
+            if chats:
+                summary = f"{stamp:%Y-%m-%d %H:%M}  ·  {total} 条"
+                status = detail
+                pending = False
+            else:
+                summary = f"{stamp:%Y-%m-%d %H:%M}    ·    {total} 张工单"
+                pending = detail
+                status = f"{pending} 张待核实" if pending else ("全部已确认" if total else "无工单")
+            target = path if chats else path.parent
+            tile = button("", lambda p=target: self.requested.emit(str(p)), "historyRow")
+            tile.setAccessibleName(f"{name}  {summary}  {status}，{action}")
+            tile.setToolTip(f"{name}\n{summary}  {status}" + (f"\n{path.parent}" if chats else ""))
             tile.setFixedHeight(73)
             box = QVBoxLayout(tile)
             box.setContentsMargins(13, 10, 13, 10)
@@ -681,7 +690,7 @@ class HistoryList(ScrollList):
             title = label(name, "batchTitle")
             title.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
             first.addWidget(title, 1)
-            first.addWidget(label("查看工单  ›", "good"))
+            first.addWidget(label(action + "  ›", "good"))
             second = row(box, 10)
             second.addWidget(label(summary, "meta"))
             second.addWidget(label(status, "pending" if pending else "verified"))
@@ -693,5 +702,8 @@ class HistoryList(ScrollList):
         if failures:
             self.box.addWidget(label(f"跳过 {failures} 份无法读取的记录。", "small", True))
         if not entries:
-            self.box.addWidget(label("这里显示已识别的工单。可从右侧「工单预览」导入聊天。", "tip", True))
+            hint = ("当前保存位置还没有聊天记录。单屏或批量导出完成后会显示在这里。"
+                    if chats else "这里显示已识别的工单。可从右侧「工单预览」导入聊天。")
+            self.box.addWidget(label(hint, "tip", True))
+        self.verticalScrollBar().setValue(0)
         return len(entries)

@@ -169,6 +169,18 @@ def main():
             host.order_page.back.click()
             app.processEvents()
             assert host.home.isVisible() and host.history_list.isVisible()
+            batch = path / "群聊导出_20260101_120000"
+            batch.mkdir()
+            (path / "聊天记录.xlsx").rename(batch / "聊天记录.xlsx")
+            host.exports_tab.click()
+            app.processEvents()
+            assert host.exports_list.isVisible() and len(host.exports_list.items) == 1
+            host.exports_list.items[0].click()
+            app.processEvents()
+            assert host.transcript.isVisible()
+            assert host.transcript.messages[0]["text"] == "需要上门服务"
+            host.transcript.back.click()
+            assert host.exports_list.isVisible()
             host.close()
         return 0
     settings_dir = Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))

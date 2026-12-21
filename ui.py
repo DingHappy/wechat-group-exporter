@@ -6,6 +6,7 @@ from pathlib import Path
 import api_key
 
 from batch import Job, adb_location, explain, run_job, split_names
+from chat_history import TranscriptPage
 from design import symbol
 from work_orders.panel import HistoryList, OrderDialog
 from PySide6.QtCore import QSize, QStandardPaths, Qt, QThread, QUrl, Signal
@@ -425,6 +426,7 @@ class Window(QWidget):
         self.quit_after = False
         self.state = self.load_state()
         self.order_page = None
+        self.transcript = None
         self.pages = QStackedWidget()
         self.home = QWidget()
         self.pages.addWidget(self.home)
@@ -446,7 +448,13 @@ class Window(QWidget):
         self.changed()
         self.hotkey = QShortcut(QKeySequence("Ctrl+Return"), self)
         self.hotkey.activated.connect(self.add_groups)
-        self.switch_list(bool(self.history_list.items and not self.entries), refresh=False)
+        initial = "groups"
+        if not self.entries:
+            if self.exports_list.items:
+                initial = "exports"
+            elif self.history_list.items:
+                initial = "orders"
+        self.switch_list(initial, refresh=False)
 
     def load_state(self):
         try:
@@ -492,7 +500,27 @@ class Window(QWidget):
         line.addWidget(self.snapshot)
 
     def build_groups(self, left):
-        title = row(left)
+        tabs = row(left, 6)
+        self.groups_tab = button("群聊清单", lambda: self.switch_list("groups"), "switch")
+        self.exports_tab = button("导出历史", lambda: self.switch_list("exports"), "switch")
+        self.history_tab = button("工单历史", lambda: self.switch_list("orders"), "switch")
+        for tab in (self.groups_tab, self.exports_tab, self.history_tab):
+            tab.setCheckable(True)
+            tab.setStyleSheet("""
+                QPushButton { border: none; background: transparent; padding: 6px 10px;
+                              font-size: 14px; color: #526A6B; border-radius: 7px; }
+                QPushButton:hover { background: #F0F6F5; }
+                QPushButton:checked { background: #DFF4ED; color: #08745D; }
+            """)
+            tabs.addWidget(tab)
+        tabs.addStretch()
+        rule(left)
+        self.group_inputs = QWidget()
+        inputs = QVBoxLayout(self.group_inputs)
+        inputs.setContentsMargins(0, 0, 0, 0)
+        inputs.setSpacing(10)
+        left.addWidget(self.group_inputs)
+        title = row(inputs)
         title.addWidget(label("选择群聊", "section"))
         self.counter = label("", "counter")
         title.addWidget(self.counter)
@@ -503,26 +531,15 @@ class Window(QWidget):
         self.editor.setFixedHeight(85)
         self.editor.setPlaceholderText("每行输入一个完整群名，支持批量粘贴")
         self.editor.setAccessibleName("要添加的微信群名，每行一个")
-        left.addWidget(self.editor)
-        tools = row(left)
+        inputs.addWidget(self.editor)
+        tools = row(inputs)
         tools.addWidget(label("⌘ + Return 快速添加" if sys.platform == "darwin" else "Ctrl + Enter 快速添加"))
         tools.addStretch()
         self.add = button("添加到清单", self.add_groups, "soft", "add", "#0A7960")
         tools.addWidget(self.add)
-        rule(left)
-        tabs = row(left, 6)
-        self.groups_tab = button("群聊清单", lambda: self.switch_list(False), "switch")
-        self.history_tab = button("识别历史", lambda: self.switch_list(True), "switch")
-        for tab in (self.groups_tab, self.history_tab):
-            tab.setCheckable(True)
-            tab.setStyleSheet("""
-                QPushButton { border: none; background: transparent; padding: 5px 13px;
-                              font-size: 14px; color: #526A6B; border-radius: 7px; }
-                QPushButton:hover { background: #F0F6F5; }
-                QPushButton:checked { background: #DFF4ED; color: #08745D; }
-            """)
-            tabs.addWidget(tab)
-        tabs.addStretch()
+        self.exports_list = HistoryList()
+        self.exports_list.requested.connect(self.open_transcript)
+        left.addWidget(self.exports_list, 1)
         self.history_list = HistoryList()
         self.history_list.requested.connect(self.open_batch)
         left.addWidget(self.history_list, 1)
@@ -546,20 +563,58 @@ class Window(QWidget):
         left.addWidget(self.list_hint)
 
     def refresh_history(self):
+        count = self.exports_list.refresh(self.path.text(), chats=True)
+        self.exports_tab.setText(f"导出历史  {count}")
         count = self.history_list.refresh(self.path.text())
-        self.history_tab.setText(f"识别历史  {count}")
+        self.history_tab.setText(f"工单历史  {count}")
 
-    def switch_list(self, show_history, *, refresh=True):
-        if show_history and refresh:
+    def switch_list(self, tab, *, refresh=True):
+        if tab != "groups" and refresh:
             self.refresh_history()
-        self.groups_tab.setChecked(not show_history)
-        self.history_tab.setChecked(show_history)
-        self.scroller.setVisible(not show_history)
-        self.history_list.setVisible(show_history)
-        self.all_button.setVisible(not show_history)
-        self.list_hint.setText("点击记录可核对本地工单，无需连接手机或再次付费。"
-                               if show_history else "按清单顺序逐群导出，群名与勾选状态保存在本机。")
+        self.groups_tab.setChecked(tab == "groups")
+        self.exports_tab.setChecked(tab == "exports")
+        self.history_tab.setChecked(tab == "orders")
+        self.group_inputs.setVisible(tab == "groups")
+        self.scroller.setVisible(tab == "groups")
+        self.exports_list.setVisible(tab == "exports")
+        self.history_list.setVisible(tab == "orders")
+        self.list_hint.setText({
+            "groups": "按清单顺序逐群导出，群名与勾选状态保存在本机。",
+            "exports": "点击记录可查看本机聊天内容。最近导出的排在最前。",
+            "orders": "点击记录可核对本地工单，无需连接手机或再次付费。",
+        }[tab])
 
+    def open_transcript(self, file):
+        if self.worker or self.transcript or self.order_page:
+            return
+        try:
+            page = TranscriptPage(Path(file), self.close_transcript, self.preview_transcript)
+        except Exception:
+            self.set_detail("聊天记录读取失败，请检查文件是否已移动或损坏。")
+            self.refresh_history()
+            return
+        self.transcript = page
+        self.hotkey.setEnabled(False)
+        self.pages.addWidget(page)
+        self.pages.setCurrentWidget(page)
+        self.setWindowTitle("聊天记录 · 微信群聊导出助手")
+
+    def close_transcript(self):
+        page, self.transcript = self.transcript, None
+        self.pages.setCurrentWidget(self.home)
+        self.pages.removeWidget(page)
+        self.hotkey.setEnabled(True)
+        self.setWindowTitle("微信群聊导出助手")
+        page.deleteLater()
+
+    def preview_transcript(self):
+        file = self.transcript.path
+        if not file.is_file():
+            QMessageBox.warning(self, "聊天记录已移动", "请返回导出历史并重新选择记录。")
+            return
+        self.open_batch(file.parent)
+        if self.order_page:
+            self.order_page.dismiss.setText("返回聊天记录")
 
     def build_options(self, right):
         right.setSpacing(8)
@@ -723,7 +778,7 @@ class Window(QWidget):
                 self.entries[name].check.setChecked(True)
         self.editor.clear()
         self.changed()
-        self.switch_list(False)
+        self.switch_list("groups")
         self.scroller.ensureWidgetVisible(self.entries[groups[-1]])
         self.status.setText(f"已选中 {len(self.selected())} 个群")
         self.set_detail("点击「开始导出」后会自动检测手机并核对群名。")
@@ -798,8 +853,14 @@ class Window(QWidget):
         if not self.isMaximized() and not self.isFullScreen():
             self.resize(self.home_size)
             self.move(self.home_position)
-        if page.output:
-            self.switch_list(True)
+        if self.transcript and not page.output:
+            self.pages.setCurrentWidget(self.transcript)
+            self.hotkey.setEnabled(False)
+            self.setWindowTitle("聊天记录 · 微信群聊导出助手")
+        elif page.output:
+            if self.transcript:
+                self.close_transcript()
+            self.switch_list("orders")
             self.status.setText("已查看本地工单")
             self.set_detail(str(page.output))
         else:
@@ -865,6 +926,7 @@ class Window(QWidget):
 
     def busy(self, value):
         self.history_list.setEnabled(not value)
+        self.exports_list.setEnabled(not value)
         for w in [self.editor, self.browse, self.detect, self.snapshot, self.key_settings,
                   self.order_preview, self.all_pages, self.limited, self.recognition]:
             w.setEnabled(not value)
@@ -896,6 +958,7 @@ class Window(QWidget):
         if job:
             self.batch_folder = None
         if job and not job.current_only:
+            self.switch_list("groups")
             for n, e in self.entries.items():
                 e.show_state("排队中" if n in job.groups else "未选择")
         self.worker.start()
@@ -963,7 +1026,7 @@ class Window(QWidget):
         elif event == "end":
             self.status.setText(f"{text}  ·  已导出 {self.success} 群，部分保存 {self.partial} 群")
             self.set_detail(
-                "本次任务结束，点击「打开目录」查看结果。"
+                "点击「导出历史」中的群名查看聊天记录。"
                 if self.success + self.partial
                 else "本次没有保存聊天记录。"
             )
@@ -980,6 +1043,8 @@ class Window(QWidget):
         self.worker = None
         worker.deleteLater()
         self.busy(False)
+        if worker.job and (self.success or self.partial):
+            self.switch_list("exports")
         if self.progress.maximum() == 0:
             self.progress.setRange(0, 1)
             self.progress.setValue(0)
