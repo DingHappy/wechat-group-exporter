@@ -99,6 +99,7 @@ class Recognizer:
     def __init__(self):
         import onnxruntime as ort
 
+        ort.disable_telemetry_events()
         options = ort.SessionOptions()
         options.intra_op_num_threads = 3
         options.inter_op_num_threads = 1
@@ -178,14 +179,10 @@ def _read(block: Block, ocr: Recognizer) -> Message:
             color = np.all(stripe == 255, axis=2)
         else:
             color = (stripe[:, :, 1] > 202) & (stripe[:, :, 0] < 190) & (stripe[:, :, 2] < 190)
-        if color[:25].mean() > 0.86:
-            # A text bubble is 118 px high plus 72 px per extra line.
-            # A quote may continue below the main white/green bubble.
-            for stop in range(118, len(body) + 4, 72):
-                if color[stop - 22 : stop].mean() < 0.74:
-                    continue
-                if len(body) - stop > 3 and color[stop : stop + 10].mean() > 0.20:
-                    continue
+        # Locate the actual lower bubble edge instead of assuming a fixed line height.
+        # This leaves room for resampling, different font metrics and a quoted reply.
+        for start, stop in _runs(color.mean(axis=1) > 0.70, 6):
+            if start <= 18 and stop - start >= 80:
                 text, score = ocr.scan(body[:stop, 183:973])
                 if text:
                     kind = "文字"
@@ -308,8 +305,18 @@ class Spreadsheet:
             self.sheet.autofilter(2, 0, 3 + (self.count - 1) % SHEET_ROWS, 6)
 
 
+def _local_items(pages, notify, staging):
+    notify("正在加载本地文字识别模型")
+    ocr = Recognizer()
+    for number, block in enumerate(_blocks(pages, notify), 1):
+        path = f"图片/{number:06d}.png"
+        Image.fromarray(block.pixels).save(staging / path, compress_level=3)
+        yield _read(block, ocr), path
+
+
 def write_report(
-    folder: Path, group: str, pages: list[Page], reason: str, notify: Callable[[str], None]
+    folder: Path, group: str, pages: list[Page], reason: str, notify: Callable[[str], None],
+    *, cloud_items: list[Message] | None = None,
 ) -> dict:
     """Write Excel, Markdown and evidence into a fresh per-group directory."""
     if not pages:
@@ -321,37 +328,46 @@ def write_report(
     pictures = folder / "图片"
     if any(path.exists() for path in (xlsx, md, pictures)):
         raise FileExistsError("导出目录中已有同名记录，请选择新的文件夹。")
-    notify("正在加载本地文字识别模型")
-    ocr = Recognizer()
     date = datetime.fromtimestamp(Path(pages[0][0]).stat().st_mtime).strftime("%Y-%m-%d %H:%M")
-    context = f"采集于 {date}，共 {len(pages)} 屏。{reason.rstrip('。')}。\n时间沿用微信的分组标记，文字与昵称由本地 OCR 识别，可能有错漏。请保留同目录的「图片」文件夹。"
+    source = "本地 OCR" if cloud_items is None else "华数 DeepSeek V4.1 Flash 视觉模型"
+    context = (
+        f"采集于 {date}，共 {len(pages)} 屏。{reason.rstrip('。')}。\n"
+        f"时间沿用微信的分组标记，文字与昵称由{source}识别，可能有错漏。请保留同目录的「图片」文件夹。"
+    )
     options = {"constant_memory": True, "strings_to_formulas": False, "strings_to_urls": False}
     with tempfile.TemporaryDirectory(dir=folder, prefix="整理中-") as temp:
         staging = Path(temp)
         (staging / pictures.name).mkdir()
+        if cloud_items is None:
+            items = _local_items(pages, notify, staging)
+        else:
+            if len(pages) != 1:
+                raise ValueError("云端识别仅支持单屏。")
+            with Image.open(pages[0][0]) as screen:
+                screen.crop(CHAT_BOX).save(staging / "图片/画面.png")
+            items = ((item, "图片/画面.png") for item in cloud_items)
         options["tmpdir"] = temp
         label = "未显示时间"
+        texts = 0
         with (
             (staging / md.name).open("w", encoding="utf-8-sig") as doc,
             xlsxwriter.Workbook(str(staging / xlsx.name), options) as book,
         ):
             table = Spreadsheet(book, f"{group} · 聊天记录", context)
             doc.write(f"# {_escape(group)} · 聊天记录\n\n{_escape(context)}\n\n")
-            for number, block in enumerate(_blocks(pages, notify), 1):
-                path = f"图片/{number:06d}.png"
-                image = Image.fromarray(block.pixels)
-                image.save(staging / path, compress_level=3)
-                item = _read(block, ocr)
+            for item, path in items:
                 if item.kind == "时间":
                     label = item.text
                     doc.write(f"## {_escape(label)}　[时间截图]({path})\n\n")
                     continue
                 table.append(item, label, path)
+                if item.kind in ("文字", "文字及引用"):
+                    texts += 1
                 review = "　〔请核对〕" if item.review else ""
                 doc.write(
                     f"**{_escape(item.sender)}**　{_escape(item.text)}{review}　[原图]({path})\n\n"
                 )
-                if item.kind in ("边界片段", "图文或其他"):
+                if cloud_items is None and item.kind in ("边界片段", "图文或其他"):
                     doc.write(f"![消息 {table.count}]({path})\n\n")
             if not table.count:
                 with Image.open(pages[0][0]) as screen:
@@ -363,4 +379,4 @@ def write_report(
             table.finish()
         for destination in (pictures, md, xlsx):
             (staging / destination.name).rename(destination)
-    return {"rows": table.count, "xlsx": str(xlsx), "md": str(md)}
+    return {"rows": table.count, "texts": texts, "xlsx": str(xlsx), "md": str(md)}

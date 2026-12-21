@@ -13,7 +13,7 @@ try {
         '--collect-data', 'pypinyin',
         '--add-data', 'checked.png:.', '--add-data', 'radio.png:.',
         '--add-data', 'ocr.ps1:.', '--add-data', 'rec.onnx:.',
-        '--exclude-module', 'tkinter', '--exclude-module', 'openpyxl',
+        '--exclude-module', 'tkinter',
         '--exclude-module', 'matplotlib', '--exclude-module', 'pandas',
         '--exclude-module', 'scipy', '--exclude-module', 'PySide6.QtNetwork',
         'main.py'

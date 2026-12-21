@@ -36,3 +36,8 @@ self-test-error.txt
 待整理截图/
 Thumbs.db
 .DS_Store
+# Local gateway credentials and work-order history
+*.key
+credentials/
+工单预览_*/
+工单预览.html

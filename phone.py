@@ -1,4 +1,4 @@
-"""USB navigation for the tested portrait WeChat layout. No messages are sent."""
+"""USB navigation in reference coordinates. No messages are sent."""
 
 from __future__ import annotations
 
@@ -72,6 +72,7 @@ class Phone:
         self._activity = ""
         self._title = None
         self._tools = None
+        self.screen_size = None
 
     def _wait(self, delay: float = 0) -> None:
         if self.stop.wait(delay):
@@ -91,7 +92,7 @@ class Phone:
         except subprocess.TimeoutExpired as error:
             raise RuntimeError("ADB 响应超时，请检查 USB 连接和手机授权。") from error
         except OSError as error:
-            raise RuntimeError("无法启动 adb.exe，请检查程序目录和 Android SDK。") from error
+            raise RuntimeError("无法启动 ADB，请检查 Android SDK。") from error
         self._wait()
         if result.returncode:
             detail = result.stderr.decode(errors="replace").lower()
@@ -99,6 +100,7 @@ class Phone:
                 ("unauthorized", "请解锁手机，允许这台电脑进行 USB 调试。"),
                 ("offline", "手机处于离线状态，请重新连接 USB 并开启 USB 调试。"),
                 ("more than one", "检测到多台 USB 设备，请只连接一台安卓手机。"),
+                ("no device", "没有检测到安卓设备，请检查 USB 数据线与调试授权。"),
                 ("securityexception", "手机拒绝模拟操作，请检查 USB 调试（安全设置）权限。"),
             ):
                 if keyword in detail:
@@ -118,6 +120,7 @@ class Phone:
         # -d binds only to USB and rejects multiple physical devices.
         self.serial = ""
         self._activity = ""
+        self.screen_size = None
         serial = self._run("-d", "get-serialno").decode(errors="replace").strip()
         if not serial or serial == "unknown":
             raise RuntimeError("请连接一台安卓手机并允许 USB 调试。")
@@ -142,9 +145,16 @@ class Phone:
         data = self._device("exec-out", "screencap", "-p")
         try:
             with Image.open(io.BytesIO(data)) as screenshot:
-                if screenshot.size != SIZE:
-                    raise RuntimeError("当前版本支持 1156 × 2510 竖屏，请检查手机分辨率和方向。")
+                width, height = screenshot.size
+                if width < 600 or not 1.7 <= height / width <= 2.45:
+                    raise RuntimeError("请使用竖屏安卓手机，退出分屏或横屏模式。")
+                if self.screen_size and screenshot.size != self.screen_size:
+                    raise RuntimeError("设备分辨率已变化，请重新检测连接。")
+                self.screen_size = screenshot.size
                 image = screenshot.convert("RGB")
+                if image.size != SIZE:
+                    image = image.resize(SIZE, Image.Resampling.BILINEAR)
+                    image.info["rescaled"] = True
         except OSError as error:
             raise RuntimeError("截图失败，请解锁手机并保持微信在前台。") from error
         if np.median(np.asarray(image.crop(TITLE))) < 210:
@@ -153,7 +163,13 @@ class Phone:
 
     def _input(self, activity: str, *args: str) -> None:
         self._require(activity)
-        self._shell("input", *args)
+        command, *values = args
+        if command in ("tap", "swipe"):
+            if not self.screen_size:
+                raise RuntimeError("尚未获取手机屏幕尺寸。")
+            for i in range(2 if command == "tap" else 4):
+                values[i] = str(round(int(values[i]) * self.screen_size[i % 2] / SIZE[i % 2]))
+        self._shell("input", command, *values)
 
     def _headings(self, im: Image.Image) -> list[str]:
         return [_normal(row[0]) for row in self.lines(im.crop(TITLE))]
@@ -162,6 +178,21 @@ class Phone:
         if im.size != SIZE or not _normal(name):
             return False
         return any(_group(text, name) for text in self._headings(im))
+
+    def current_group(self) -> tuple[str, Image.Image]:
+        """Take exactly one screenshot without launching WeChat or injecting any input."""
+        activity = self._focus()
+        if activity not in (MAIN, CHAT):
+            raise RuntimeError("请解锁手机，打开要导出的微信群并收起键盘。")
+        image = self._capture(activity)
+        names = []
+        for text in self._headings(image):
+            match = re.fullmatch(r"(.+)\([1-9][0-9]*人?\)", text)
+            if match and match[1] not in {"微信", "WeChat", "群聊", "通讯录"}:
+                names.append(match[1])
+        if len(names) != 1:
+            raise RuntimeError("未能确认唯一的群名和人数，请打开聊天页面，确保标题完整可见。")
+        return names[0], self._attach(image, activity)
 
     def _attach(self, image: Image.Image, activity: str) -> Image.Image:
         self._require(activity)
