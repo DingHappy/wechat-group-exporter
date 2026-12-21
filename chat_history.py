@@ -74,7 +74,8 @@ class TranscriptPage(QWidget):
     def __init__(self, path, back, orders):
         super().__init__()
         self.path = path
-        group, self.messages = intake.read_transcript(path)
+        self.preview_order = orders
+        self.group, self.messages = intake.read_transcript(path)
         self.setObjectName("review")
         self.setAttribute(Qt.WA_StyledBackground)
         self.setStyleSheet(THEME)
@@ -97,8 +98,8 @@ class TranscriptPage(QWidget):
         wrap.addWidget(content)
         layout.addLayout(wrap, 1)
         head = row(body, 12)
-        name = label(group, "section")
-        name.setToolTip(group)
+        name = label(self.group, "section")
+        name.setToolTip(self.group)
         name.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         head.addWidget(name, 1)
         head.addWidget(label(f"{len(self.messages)} 条", "count"))
@@ -149,7 +150,8 @@ class TranscriptPage(QWidget):
         first = page * self.PAGE_SIZE
         end = min(first + self.PAGE_SIZE, len(self.matches))
         for msg in self.matches[first:end]:
-            view, _ = message_view(msg, [], None)
+            action = self.preview_order if intake.menu_entry(msg["text"]) else None
+            view, _ = message_view(msg, [], None, menu_action=action)
             self.chat.box.addWidget(view)
         if not self.matches:
             hint = ("没有匹配的消息。" if self.messages else

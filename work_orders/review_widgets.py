@@ -244,7 +244,7 @@ class ScrollList(QScrollArea):
             self.ensureWidgetVisible(widget, 0, 10)
 
 
-def message_view(msg, links, jump):
+def message_view(msg, links, jump, *, menu_action=None):
     view, box = frame("message", (0, 0, 0, 0), 4)
     line = row(box, 9)
     who = msg["sender"] or "消息"
@@ -268,6 +268,10 @@ def message_view(msg, links, jump):
     meta.addStretch()
     if msg.get("review"):
         meta.addWidget(label("请核对", "pending"))
+    if menu_action is not None:
+        meal = button("备餐工单…", partial(menu_action, msg), "ref")
+        meal.setToolTip("只用这条菜单生成一张本地待核实工单")
+        meta.addWidget(meal)
     if links:
         number, is_source = links[0]
         text = f"{'工单' if is_source else '关联'} {number:02d}"

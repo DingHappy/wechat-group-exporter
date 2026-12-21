@@ -182,6 +182,15 @@ def main():
             host.transcript.back.click()
             assert host.exports_list.isVisible()
             host.close()
+            menu = OrderDialog(None, path, suggested_group="示例群", menu_message={
+                "text": "2月3日 周一\n炒青菜\n冬瓜汤\n主食：米饭一碗\n辅食：芋头",
+            })
+            assert menu.generate.text() == "本地生成备餐工单"
+            menu.generate.click()
+            assert menu.worker is None and len(menu.cards) == 1
+            assert menu.review.order(1)["preview_status"] == "待核实"
+            assert "炒青菜、冬瓜汤" in menu.review.order(1)["work_description"]
+            menu.reject()
         return 0
     settings_dir = Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))
     settings_dir.mkdir(parents=True, exist_ok=True)

@@ -607,12 +607,12 @@ class Window(QWidget):
         self.setWindowTitle("微信群聊导出助手")
         page.deleteLater()
 
-    def preview_transcript(self):
+    def preview_transcript(self, menu_message=None):
         file = self.transcript.path
         if not file.is_file():
             QMessageBox.warning(self, "聊天记录已移动", "请返回导出历史并重新选择记录。")
             return
-        self.open_batch(file.parent)
+        self.open_batch(file.parent, self.transcript.group, menu_message=menu_message)
         if self.order_page:
             self.order_page.dismiss.setText("返回聊天记录")
 
@@ -825,10 +825,11 @@ class Window(QWidget):
                 recent = candidates[0].parent
         self.open_batch(recent, groups[0] if len(groups) == 1 else "")
 
-    def open_batch(self, recent, group=""):
+    def open_batch(self, recent, group="", *, menu_message=None):
         if self.worker or self.order_page:
             return
-        page = OrderDialog(self.pages, self.path.text(), recent, group)
+        page = OrderDialog(self.pages, self.path.text(), recent, group,
+                           menu_message=menu_message)
         self.order_page = page
         self.home_size = self.size()
         self.home_position = self.pos()

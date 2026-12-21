@@ -77,7 +77,7 @@ def ask(parent, title, body, action):
 class OrderDialog(QWidget):
     closed = Signal()
 
-    def __init__(self, parent, destination, recent=None, suggested_group=""):
+    def __init__(self, parent, destination, recent=None, suggested_group="", *, menu_message=None):
         super().__init__(parent)
         self.setWindowTitle("工单预览 · 微信群聊导出助手")
         self.setAttribute(Qt.WA_StyledBackground)
@@ -100,7 +100,10 @@ class OrderDialog(QWidget):
         self.refresh_history()
         excel = self.recent / "聊天记录.xlsx" if self.recent else None
         preferred = self.recent / FILENAME if self.recent else None
-        if excel and excel.is_file():
+        if menu_message is not None:
+            self.new_form()
+            self.set_input(suggested_group, intake.normalize([menu_message]), "所选菜单")
+        elif excel and excel.is_file():
             self.new_form()
             self.load_file(excel)
         elif self.history_box.count():
@@ -184,17 +187,18 @@ class OrderDialog(QWidget):
         self.editor = QPlainTextEdit()
         self.editor.setPlaceholderText("在这里粘贴同一个群的聊天记录，或导入聊天记录.xlsx。")
         content.addWidget(self.editor, 1)
-        right, notes = frame("panel", (20, 23, 20, 20), 15)
+        right, notes = frame("panel", (20, 18, 20, 18), 9)
         box.addWidget(right, 2)
         notes.addWidget(label("识别前核对", "section"))
         for title, desc in (
-            ("消息范围", "每次分析一个群，最多 500 条消息、6 万字。导入 Excel 后可核对群名和消息。"),
-            ("付费识别", "点击「付费识别」后，消息正文、时间和发言人代号将发送至华数 DeepSeek V4.1 Flash，按用量计费。请先检查正文中的个人信息。"),
-            ("本地核对", "群名字段留在本机，不上传表格或图片。生成后可以对照原话编辑、删除或确认工单。不入库，不派单。")):
+            ("消息范围", "每次分析一个群，最多 500 条、6 万字。"),
+            ("整份菜单", "单独导入或粘贴含日期、菜品、主食和辅食的菜单，可在本机生成一张备餐工单。"),
+            ("付费识别", "点击「付费识别」会将正文、时间和发言人代号发至华数 DeepSeek V4.1 Flash，按用量计费。请先检查个人信息。"),
+            ("本地核对", "群名字段、表格和图片留在本机。工单可编辑、删除或确认，不入库、不派单。")):
             notes.addWidget(label(title, "name"))
             notes.addWidget(label(desc, "lead", True))
         notes.addStretch()
-        notes.addWidget(label("已识别过的内容可从上方「历史记录」打开，无需重复付费。", "tip", True))
+        notes.addWidget(label("查看历史记录无需重复付费。", "tip", True))
 
     def _build_review(self):
         self.review_page = QWidget()
@@ -330,8 +334,13 @@ class OrderDialog(QWidget):
             control.setEnabled(ready)
         self.editor.setReadOnly(not ready or self.imported is not None)
         self.generate.setVisible(not saved)
+        text = self.editor.toPlainText()
+        if self.imported:
+            text = self.imported[0]["text"] if len(self.imported) == 1 else ""
+        local_menu = intake.menu_entry(text) is not None
         self.generate.setText("重试本地保存" if self.unsaved is not None else
-                              "识别中…" if busy else "付费识别")
+                              "识别中…" if busy else
+                              "本地生成备餐工单" if local_menu else "付费识别")
         self.generate.setEnabled(not saved and not busy and (
             self.unsaved is not None or bool(self.group.text().strip() and self.editor.toPlainText().strip())))
         self.open_folder.setVisible(saved)
@@ -371,12 +380,18 @@ class OrderDialog(QWidget):
         except Exception:  # noqa: BLE001 - malformed workbook errors from parser backends
             self.info.setText("导入失败，请选择单群 Excel、JSON 或 UTF-8 文本。每次最多 500 条、6 万字。")
             return
+        self.set_input(group, rows, path.name)
+
+    def set_input(self, group, rows, source_name):
         self.imported = rows
         self.group.setText(group)
         self.editor.setPlainText("\n\n".join(
             f"{r['id']:02d}   {r['sender']}  {r['time']}\n{r['text']}" for r in rows))
-        self.source.setText(f"已导入 {len(rows)} 条消息 · {path.name}")
-        self.info.setText("仅发送上方列出的消息，不上传 Excel 文件和图片。")
+        self.source.setText(f"已导入 {len(rows)} 条消息 · {source_name}")
+        if len(rows) == 1 and intake.menu_entry(rows[0]["text"]):
+            self.info.setText("已识别出完整菜单，可在本机生成一张备餐工单。")
+        else:
+            self.info.setText("仅发送上方列出的消息，不上传 Excel 文件和图片。")
         self.update_buttons()
 
     def start(self):
@@ -387,6 +402,11 @@ class OrderDialog(QWidget):
             return
         try:
             rows = self.imported or intake.from_text(self.editor.toPlainText())
+            preview = intake.menu_preview(self.group.text(), rows)
+            if preview is not None:
+                self.unsaved = preview
+                self.save_result()
+                return
         except ValueError as exc:
             self.info.setText(str(exc))
             return

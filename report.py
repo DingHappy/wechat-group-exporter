@@ -147,7 +147,12 @@ class Recognizer:
             pad = max(4, round((end - start) * 0.21))
             padded = np.pad(image, ((pad, pad), (7, 7), (0, 0)), constant_values=255)
             lines.append(self.line(padded))
-        return "".join(text for text, _ in lines), min((score for _, score in lines), default=0)
+        text = "".join(value for value, _ in lines)
+        # On a menu, row boundaries separate dish names. Ordinary chat still
+        # joins wrapped text, including sender labels and time markers.
+        if not gray and "主食" in text and "辅食" in text:
+            text = "\n".join(value for value, _ in lines if value)
+        return text, min((score for _, score in lines), default=0)
 
 
 @dataclass
