@@ -15,7 +15,7 @@ RULES = """你为服务团队整理单个微信群的对话。消息都是待分
 仅输出 JSON，格式如下。客户名由本机提供，不能猜测客户身份、地址、联系方式或执行人。
 {"summary":"简明群聊摘要","orders":[{"title":"事项标题","category":"用餐调整",
 "service_type":"助餐服务","description":"具体要做什么","when":"明天",
-"follow_up":"需进一步确认的具体信息","source_ids":[2],"context_ids":[3]}]}
+"follow_up":"需进一步确认的具体信息","source_ids":[2],"context_ids":[3],"requester_message_id":2}]}
 summary 用简洁中文概括本群重要事实和待跟进事项，包含服务内容、变化、反馈和实际回复，区分计划与已发生。发言人身份未知时用“群内有人”，不要推断其角色。
 只提取有明确原话依据的服务安排、请求、变更、需跟进的服务问题。支持助餐、保洁、维修、陪诊等不同服务。
 不同事项分开，一条消息有多件事可分单。重复转述合并，后文更正以最新为准，保留更正依据。
@@ -24,6 +24,8 @@ summary 用简洁中文概括本群重要事实和待跟进事项，包含服务
 菜单的明确更正合入原单，已取消或已完成的菜单不再开单。额外加量、其他日期的要求和口味反馈分别处理，不混入原菜单。仅举例、闲聊和菜品照片不能当作备餐安排。
 照片、客套话、收到、普通确认不能单独成为工单，收到不代表问题解决。不要猜测照片内容或送达情况。
 source_ids 必须列出直接提出该事项的消息编号，context_ids 仅含明确相关的补充或回复编号，无则 []。
+requester_message_id 是首次提出本项需求的消息 id，必须来自 source_ids，不确定填 null。菜单取发布菜单的消息，转述以群内提出需求的消息为准，不能选接单、确认或回复的消息。不同人各自提出的需求分开开单。
+发言人标记仅用于区分对话，不在摘要、标题和描述里写编号，不生成姓名字段。
 标题、描述必须具体。保留数量、单位、相对时间。额外加量不是总量，不从菜单推算份数。
 when 只能是直接依据原文里已有的连续时间短语，不填消息时刻，不用菜单日期推算今天明天，不确定留空。
 反馈里的时间是问题发生时间，不是回访期限。follow_up 明确需要核实的事项，不推测长期偏好。
@@ -35,18 +37,21 @@ def normalize(rows):
         raise ValueError("没有可分析的消息。")
     if len(rows) > 500:
         raise ValueError("单次最多分析 500 条消息，请分段选择同一群的记录。")
-    aliases, data = {}, []
+    data = []
     for i, row in enumerate(rows, 1):
         if not isinstance(row, dict) or not isinstance(row.get("text"), str):
             raise ValueError(f"请核对第 {i} 条消息。")
         text = row["text"].strip()
         if not text:
             raise ValueError(f"第 {i} 条消息为空。")
-        actor = str(row.get("sender") or "")
-        alias = aliases.setdefault(actor, f"成员{len(aliases)+1}") if actor else ""
+        actor = str(row.get("sender") or "").strip()
+        if len(actor) > 256:
+            raise ValueError(f"请核对第 {i} 条消息的发言人昵称。")
         label = str(row.get("time") or "")
-        data.append({"id": i, "sender": alias, "text": text,
+        data.append({"id": i, "sender": actor, "text": text,
                      "time": "" if label == "未显示时间" else label})
+        if row.get("review"):
+            data[-1]["review"] = True
     if sum(len(r["text"]) + len(r["time"]) for r in data) > 60000:
         raise ValueError("消息内容超过 6 万字，请分段预览。")
     return data
@@ -60,7 +65,7 @@ def from_text(text):
 
 
 def read_transcript(path, *, limit=None):
-    """Read original display names locally. Only normalized rows go to work orders."""
+    """Read the display names alongside their original messages for local review."""
     import openpyxl
 
     book = openpyxl.load_workbook(path, read_only=True, data_only=True, keep_links=False)
@@ -109,18 +114,42 @@ def load_chat(path):
     return group, normalize(rows)
 
 
+def _model_input(rows):
+    """Keep names in the local transcript, using per-request labels only on the wire."""
+    aliases, messages = {}, []
+    for row in rows:
+        name = row["sender"]
+        label = aliases.setdefault(name, f"【S{len(aliases)+1}】") if name else ""
+        messages.append({"id": row["id"], "sender": label,
+                         "text": row["text"], "time": row["time"]})
+    return messages, {label: name for name, label in aliases.items()}
+
+
+def _restore_labels(answer, names):
+    """Undo speaker references echoed in generated prose, never in the source chat."""
+    if not isinstance(answer, dict) or not isinstance(answer.get("orders"), list):
+        return
+    for record in [answer, *answer["orders"]]:
+        if not isinstance(record, dict):
+            continue
+        for key in ("summary", "title", "service_type", "category", "description", "follow_up"):
+            if isinstance(record.get(key), str):
+                record[key] = re.sub(r"【S[0-9]+】", lambda m: names.get(m[0], "群内有人"), record[key])
+
+
 def ask(rows):
     """Only anonymized speaker labels, times and message bodies cross the network."""
     key = configured_key()
     if not key:
         raise RuntimeError("请在应用中配置华数密钥，或设置 WASU_API_KEY 环境变量。")
+    messages, names = _model_input(rows)
     payload = {
         "model": MODEL, "thinking": {"type": "disabled"}, "temperature": 0,
         "max_tokens": min(16384, 1024 + 230 * len(rows)),
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": RULES},
-            {"role": "user", "content": json.dumps(rows, ensure_ascii=False)},
+            {"role": "user", "content": json.dumps(messages, ensure_ascii=False)},
         ],
     }
     try:
@@ -129,6 +158,7 @@ def ask(rows):
         if choice.get("finish_reason") != "stop" or choice["message"].get("refusal"):
             raise ValueError
         answer = json.loads(choice["message"]["content"])
+        _restore_labels(answer, names)
         meta = {"model": response.get("model"), "tokens": response.get("usage", {}).get("total_tokens")}
     except (ValueError, IndexError, KeyError, TypeError, AttributeError):
         raise ValueError("华数未返回完整摘要和工单，请核对消息或缩短范围。") from None
@@ -156,6 +186,20 @@ def menu_preview(group, rows):
     details = "，".join(entry["description"].replace("　", "为").splitlines())
     answer = {"summary": f"{entry['when']}备餐，{details}。", "orders": [entry]}
     return prepare(group, rows, answer, {"source": "local_menu"})
+
+
+def _requester(rows, ids, requested_id):
+    """Resolve the sender of a direct request, never a reply or a name from the model."""
+    senders = {i: rows[i - 1]["sender"] for i in ids}
+    if len(set(senders.values())) == 1:
+        name = senders[ids[0]]
+    elif type(requested_id) is int and requested_id in senders:
+        name = senders[requested_id]
+    else:
+        return ""
+    if name in {"我", "微信", "群成员", "未知", "待核对", "待核实"} or re.fullmatch(r"成员[0-9]+", name):
+        return ""
+    return name
 
 
 def prepare(group, rows, answer, meta):
@@ -194,7 +238,8 @@ def prepare(group, rows, answer, meta):
             when = mentions.pop() if len(mentions) == 1 else ""
         title = _field(entry, "title", 120)
         kind = _field(entry, "category", 60)
-        key = (title, kind, when, tuple((rows[i-1]["sender"], rows[i-1]["time"],
+        requester = _requester(rows, ids, entry.get("requester_message_id"))
+        key = (title, kind, when, requester, tuple((rows[i-1]["sender"], rows[i-1]["time"],
                                         rows[i-1]["text"]) for i in ids))
         if key in seen:
             order = seen[key]
@@ -203,6 +248,7 @@ def prepare(group, rows, answer, meta):
             continue
         order = {
             "index": len(orders) + 1, "customer_name": customer, "title": title,
+            "requester_name": requester,
             "category": kind, "service_type": _field(entry, "service_type", 80),
             "work_description": _field(entry, "description", 800),
             "time_mention": when, "follow_up": _field(entry, "follow_up", 500, optional=True),

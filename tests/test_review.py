@@ -240,6 +240,49 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(host.selected(), ("模拟群",))
         host.close()
 
+    def test_nickname_roundtrip_search_edit_and_reconfirm(self):
+        self.messages[1]["sender"] = "小夏"
+        self.messages[2]["sender"] = "小冬"
+        self.messages[3]["sender"] = "接单人"
+        data = intake.prepare("原客户群", self.messages, self.answer, {})
+        file = Review.create(self.root, data).file
+        panel = self.panel()
+        self.assertEqual(panel.customer.text(), "原客户群")
+        self.assertEqual(panel.cards[2].requester.text(), "小冬")
+        panel.search.setText("小冬")
+        self.assertTrue(panel.bubbles[3][1].property("active"))
+        self.assertFalse(panel.bubbles[4][1].property("active"))
+        panel.cards[2].confirm.click()
+        panel.cards[2].edit.click()
+        field = panel.form.controls["requester_name"]
+        self.assertEqual(field.text(), "小冬")
+        field.setText("冬冬")
+        panel.form.save.click()
+        panel.close()
+        again = Review.load(file)
+        self.assertEqual(again.order(2)["requester_name"], "冬冬")
+        self.assertEqual(again.order(2)["preview_status"], PENDING)
+        self.assertEqual(again.order(2)["customer_name"], "原客户群")
+        self.assertEqual(again.order(1)["requester_name"], "小夏")
+        self.assertEqual(again.data["messages"][2]["sender"], "小冬")
+
+    def test_legacy_order_does_not_guess_or_rewrite_name_on_open(self):
+        file = Review.create(self.root, self.data).file
+        original = json.loads(file.read_text(encoding="utf-8"))
+        for order in original["orders"]:
+            del order["requester_name"]
+        original["messages"][1]["sender"] = "成员1"
+        file.write_text(json.dumps(original), encoding="utf-8")
+        before = file.read_bytes()
+        panel = self.panel()
+        self.assertEqual(panel.cards[1].requester.text(), "待核实")
+        self.assertEqual(file.read_bytes(), before)
+        panel.cards[1].edit.click()
+        panel.form.controls["requester_name"].setText("补录昵称")
+        panel.form.save.click()
+        panel.close()
+        self.assertEqual(Review.load(file).order(1)["requester_name"], "补录昵称")
+
     def test_large_batch_keeps_last_source_visible(self):
         self.data["messages"] += [
             {"sender": "成员9", "id": i, "time": "12:00", "text": "保洁服务" * 12 + "。"}

@@ -71,7 +71,7 @@ class MenuTests(unittest.TestCase):
         self.assertEqual(dlg.generate.text(), "本地生成备餐工单")
         dlg.generate.click()
         self.check_order(dlg.review.data)
-        self.assertNotIn("模拟用户", str(dlg.review.data))
+        self.assertEqual(dlg.cards[1].requester.text(), "模拟用户")
         dlg.close()
 
     def test_pick_just_one_menu_in_export_history(self):
@@ -104,6 +104,7 @@ class MenuTests(unittest.TestCase):
         dialog.generate.click()
         self.check_order(dialog.review.data)
         self.assertEqual(len(dialog.review.data["messages"]), 1)
+        self.assertEqual(dialog.review.order(1)["requester_name"], "模拟用户")
         dialog.back.click()
         self.assertTrue(window.history_tab.isChecked())
         self.assertEqual(len(window.history_list.items), 1)
@@ -125,7 +126,9 @@ class MenuTests(unittest.TestCase):
         self.assertIn("清蒸鱼山药汤炒菠菜", data["orders"][0]["work_description"])
 
     def test_mixed_orders_merge_dishes_and_keep_changes_separate(self):
-        rows = intake.normalize([{"text": MENU}, {"text": "明天多加一个馒头"}, {"text": "收到"}])
+        rows = intake.normalize([{"text": MENU, "sender": "菜单发布人"},
+                                 {"text": "明天多加一个馒头", "sender": "小周"},
+                                 {"text": "收到", "sender": "值班客服"}])
         parts = [dict(title=name, service_type="助餐服务", category="菜单",
                       description=name, source_ids=[1]) for name in ["清蒸鱼", "炒菠菜"]]
         extra = dict(title="加量", service_type="助餐服务", category="调整", description="多加一个馒头",
@@ -137,6 +140,7 @@ class MenuTests(unittest.TestCase):
         self.assertNotIn("多加", data["orders"][0]["work_description"])
         self.assertEqual(data["orders"][1]["time_mention"], "明天")
         self.assertEqual(data["orders"][1]["context_ids"], [3])
+        self.assertEqual([o["requester_name"] for o in data["orders"]], ["菜单发布人", "小周"])
 
     def test_no_menu_for_cancelled_incomplete_or_mixed_text(self):
         for text in ("收到", "[图片]菜单", MENU.split("\n主食")[0], MENU + "\n这份取消",

@@ -194,7 +194,7 @@ class OrderDialog(QWidget):
             ("消息范围", "每次分析一个群，最多 500 条、6 万字。"),
             ("整份菜单", "单独导入或粘贴含日期、菜品、主食和辅食的菜单，可在本机生成一张备餐工单。"),
             ("付费识别", "点击「付费识别」会将正文、时间和发言人代号发至华数 DeepSeek V4.1 Flash，按用量计费。请先检查个人信息。"),
-            ("本地核对", "群名字段、表格和图片留在本机。工单可编辑、删除或确认，不入库、不派单。")):
+            ("本地核对", "群名作为客户，按提出需求的原话填写群昵称。昵称字段留在本机，可在工单中修改，不入库、不派单。")):
             notes.addWidget(label(title, "name"))
             notes.addWidget(label(desc, "lead", True))
         notes.addStretch()
@@ -235,7 +235,7 @@ class OrderDialog(QWidget):
         self.search = QLineEdit()
         self.search.setObjectName("search")
         self.search.setClearButtonEnabled(True)
-        self.search.setPlaceholderText("查找原话")
+        self.search.setPlaceholderText("查找昵称或原话")
         self.search.setToolTip("输入关键词，按回车查找下一条")
         self.search.setMaximumWidth(170)
         self.search.setMinimumWidth(88)
@@ -391,7 +391,7 @@ class OrderDialog(QWidget):
         if len(rows) == 1 and intake.menu_entry(rows[0]["text"]):
             self.info.setText("已识别出完整菜单，可在本机生成一张备餐工单。")
         else:
-            self.info.setText("仅发送上方列出的消息，不上传 Excel 文件和图片。")
+            self.info.setText("工单识别只发送正文、时间和发言人代号，群名与昵称字段留在本机。")
         self.update_buttons()
 
     def start(self):
@@ -562,7 +562,8 @@ class OrderDialog(QWidget):
             self.highlight(self.focused)
             self.info.setText("已保存在本机。")
             return
-        matches = [m["id"] for m in self.review.data["messages"] if q in m["text"].casefold()]
+        matches = [m["id"] for m in self.review.data["messages"]
+                   if q in m["text"].casefold() or q in m["sender"].casefold()]
         if not matches:
             self.info.setText("没有找到相关消息。")
             self.highlight(self.focused)

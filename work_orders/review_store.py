@@ -10,6 +10,7 @@ PENDING = "待核实"
 CONFIRMED = "已确认"
 FIELDS = {
     "title": ("工单标题", 120, True),
+    "requester_name": ("需求提出人", 256, False),
     "service_type": ("服务类型", 80, True),
     "category": ("事项分类", 60, True),
     "time_mention": ("涉及时间", 80, False),
@@ -58,6 +59,8 @@ def validate(data):
     for order in orders:
         if not isinstance(order, dict):
             raise invalid
+        # Older batches retain only pseudonyms. Do not guess a name or rewrite the file.
+        order.setdefault("requester_name", "")
         index = order.get("index")
         if (type(index) is not int or not 1 <= index <= 500 or index in seen
                 or order.get("customer_name") != data["customer_name"]
@@ -148,7 +151,7 @@ class Review:
 
     def edit(self, number, fields):
         old = self.order(number)
-        values = checked_fields(fields)
+        values = checked_fields({**old, **fields})
         if all(old[k] == v for k, v in values.items()):
             return False
         updated = dict(old, **values, preview_status=PENDING, edited_at=now())

@@ -304,6 +304,11 @@ class OrderCard(QFrame):
         desc = "   ·   ".join(s for s in (order["service_type"], order["category"],
                                        order["time_mention"]) if s)
         box.addWidget(label(desc, "type", True))
+        person = row(box, 10)
+        person.addWidget(label("需求提出人", "meta"), 0, Qt.AlignTop)
+        self.requester = label(order["requester_name"] or "待核实", "body", True)
+        self.requester.setAccessibleName("需求提出人")
+        person.addWidget(self.requester, 1)
         for key, word in (("work_description", "内容"), ("follow_up", "跟进")):
             if order[key]:
                 item = row(box, 10)
@@ -348,7 +353,8 @@ class EditForm(QWidget):
         scroll.box.addLayout(form)
         self.controls = {}
         for (key, (name, limit, required)), (y, x, span) in zip(
-                FIELDS.items(), [(0, 0, 3), (2, 0, 1), (2, 1, 1), (2, 2, 1), (4, 0, 3), (6, 0, 3)]):
+                FIELDS.items(), [(0, 0, 2), (0, 2, 1), (2, 0, 1), (2, 1, 1), (2, 2, 1),
+                                 (4, 0, 3), (6, 0, 3)], strict=True):
             multiline = key in ("work_description", "follow_up")
             control = QPlainTextEdit() if multiline else QLineEdit()
             if multiline:
@@ -358,7 +364,9 @@ class EditForm(QWidget):
                 control.setMaxLength(limit * 2)
             control.setAccessibleName(name)
             control.setPlaceholderText("请输入" + name if required else "未明确可留空")
-            field = label(name + ("" if required else "  ·  选填"), "key")
+            if key == "requester_name":
+                control.setPlaceholderText("填写群昵称")
+            field = label(name + ("" if required or key == "requester_name" else "  ·  选填"), "key")
             field.setBuddy(control)
             form.addWidget(field, y, x, 1, span)
             form.addWidget(control, y + 1, x, 1, span)
