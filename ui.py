@@ -289,6 +289,7 @@ class Worker(QThread):
 
             with LocalOCR() as reader:
                 phone = Phone(adb_location(), reader.lines, self.stop)
+                phone.search_progress = lambda name, msg: self.event.emit("progress", name, msg)
                 if self.job is None:
                     self.event.emit("device", "", phone.connect())
                 else:

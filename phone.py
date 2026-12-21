@@ -35,30 +35,103 @@ def _group(text: str, name: str) -> bool:
     return bool(match and match[1] == _normal(name))
 
 
-def _results(lines: Iterable[Line], name: str) -> list[tuple[int, int]]:
+# Search results are measured after conversion to SIZE. Some layouts put the
+# first section label just above the lower edge of the search field.
+RESULTS_BOX = (0, 240, SIZE[0], 2240)
+RESULT_LEFT = int(SIZE[0] * 0.125)
+RESULT_RIGHT = int(SIZE[0] * 0.34)
+GROUP_SECTIONS = {"群聊", "群组", "群組", "groupchats"}
+FREQUENT_SECTIONS = {"最常使用", "最近使用", "frequentlyused", "mostfrequent"}
+OTHER_SECTIONS = {
+    "联系人", "聯絡人", "聊天记录", "聊天記錄", "消息", "公众号", "小程序", "文件", "功能",
+    "服务", "关注的服务号", "搜索网络结果", "搜一搜", "网络结果", "视频号", "朋友圈",
+    "contacts", "chathistory", "messages", "officialaccounts", "miniprograms",
+    "files", "features", "services", "moments", "channels", "searchtheweb",
+}
+
+
+def _visual_lines(lines: Iterable[Line], *, search=False) -> list[Line]:
+    """Join nearby OCR fragments on the same baseline, never across an avatar gutter."""
+    bands = []
+    for box in sorted(lines, key=lambda b: b[2]):
+        text, x, y, right, bottom = box
+        if not _normal(text) or right <= x or bottom <= y:
+            continue
+        for band in reversed(bands):
+            # Compare against the first box, not the union. This prevents a tall
+            # fragment from linking two distinct rows into a single candidate.
+            _, _, top, _, end = band[0]
+            overlap = min(bottom, end) - max(y, top)
+            if overlap >= 0.55 * min(end - top, bottom - y):
+                band.append(box)
+                break
+        else:
+            bands.append([box])
+
+    merged = []
+    for band in bands:
+        row = []
+        for text, x, y, right, bottom in sorted(band, key=lambda b: b[1]):
+            if row:
+                prev, left, top, end, base = row[-1]
+                gap = x - end
+                same_side = not search or (left < RESULT_LEFT) == (x < RESULT_LEFT)
+                if same_side and -10 <= gap <= max(52, 2 * max(base - top, bottom - y)):
+                    row[-1] = (prev + text, left, min(top, y), max(end, right), max(base, bottom))
+                    continue
+            row.append((text, x, y, right, bottom))
+        merged.extend(row)
+    return merged
+
+
+def _truncated_group(value: str, target: str) -> bool:
+    """Recognize an explicit ellipsis before a member count, only for navigation."""
+    # WeChat can hide the distinguishing suffix even when the full query was
+    # entered. OCR sometimes reads two dots instead of three. Never accept a
+    # plain substring or use a shortened name to authorize capture.
+    match = re.fullmatch(r"(.+?)(?:[.。·]{2,}|⋯)\([1-9][0-9]*人?\)", value)
+    if not match:
+        return False
+    prefix = match[1]
+    return 6 <= len(prefix) < len(target) and target.startswith(prefix)
+
+
+def _search_results(lines: Iterable[Line], name: str) -> tuple[list[tuple[int, int]], bool]:
+    """Find navigation candidates. Only the opened chat can confirm its full name."""
+    target = _normal(name)
     matches = []
-    in_groups = False
-    for text, x, y, right, bottom in sorted(lines, key=lambda item: item[2]):
-        if x < 160:
-            # Avatars can also be recognized as text at the left margin.
-            section = _normal(text)
-            if section in {"群聊", "最常使用"}:
-                in_groups = True
-            elif section in {
-                "联系人",
-                "聊天记录",
-                "公众号",
-                "小程序",
-                "文件",
-                "功能",
-                "服务",
-                "关注的服务号",
-                "搜索网络结果",
-            }:
-                in_groups = False
-        elif in_groups and 175 <= x <= 275 and _group(text, name):
+    section = ""
+    found_section = False
+    for text, x, y, right, bottom in _visual_lines(lines, search=True):
+        value = _normal(text)
+        # A network heading can be indented or include its icon in the OCR
+        # text. Never keep the previous Group Chats section open below it.
+        if x < 200 and value.endswith(("搜索网络结果", "网络结果")):
+            section = ""
+            continue
+        if x < RESULT_LEFT:
+            heading = re.sub(r"(?:\(\d+\+?\)|\d+\+?)?[>›»]?$", "", value.casefold())
+            if heading in GROUP_SECTIONS | FREQUENT_SECTIONS:
+                section = heading
+                found_section = True
+            elif heading in OTHER_SECTIONS or right > 180:
+                # Unknown wide left-aligned labels may start another section.
+                # Ignore small bits of OCR noise inside the avatar column.
+                section = ""
+            continue
+        if not section or not target or x > RESULT_RIGHT:
+            continue
+        # A bare name is only a candidate under the explicit Group Chats
+        # heading. Mixed sections also contain contacts, so require a count.
+        if _group(value, target) or (
+            section in GROUP_SECTIONS and (value == target or _truncated_group(value, target))
+        ):
             matches.append(((x + right) // 2, (y + bottom) // 2))
-    return matches
+    return matches, found_section
+
+
+def _results(lines: Iterable[Line], name: str) -> list[tuple[int, int]]:
+    return _search_results(lines, name)[0]
 
 
 class Phone:
@@ -69,6 +142,7 @@ class Phone:
         self.lines = lines
         self.stop = stop
         self.serial = ""
+        self.search_progress: Callable[[str, str], None] | None = None
         self._activity = ""
         self._title = None
         self._tools = None
@@ -172,12 +246,18 @@ class Phone:
         self._shell("input", command, *values)
 
     def _headings(self, im: Image.Image) -> list[str]:
-        return [_normal(row[0]) for row in self.lines(im.crop(TITLE))]
+        return [_normal(row[0]) for row in _visual_lines(self.lines(im.crop(TITLE)))]
 
     def verify_title(self, im: Image.Image, name: str) -> bool:
         if im.size != SIZE or not _normal(name):
             return False
-        return any(_group(text, name) for text in self._headings(im))
+        if any(_group(text, name) for text in self._headings(im)):
+            return True
+        # The standard crop can remove the first character or the count on
+        # long titles. Retry with more horizontal space, still requiring all
+        # characters and the member count on a single visual line.
+        wide = im.crop((105, TITLE[1], SIZE[0] - 105, TITLE[3]))
+        return any(_group(row[0], name) for row in _visual_lines(self.lines(wide)))
 
     def current_group(self) -> tuple[str, Image.Image]:
         """Take exactly one screenshot without launching WeChat or injecting any input."""
@@ -205,19 +285,44 @@ class Phone:
         self._activity = activity
         return image
 
-    def _find_result(self, name: str) -> tuple[int, int]:
-        # Exclude the search box itself. Coordinates below this crop are local.
-        for delay in (0.85, 0.6, 0.9):
+    def _find_result(self, name: str) -> tuple[int, int] | None:
+        """Never tap the query itself. None means the user opened a chat manually."""
+        seen_section = False
+        for attempt, delay in enumerate((0.85, 0.65, 1.0)):
             self._wait(delay)
+            if self._focus() in (MAIN, CHAT):
+                return None
             screen = self._capture(SEARCH)
-            rows = self.lines(screen.crop((0, 330, 1156, 2160)))
-            matches = _results(rows, name)
+            results = screen.crop(RESULTS_BOX)
+            if attempt == 1:
+                # Search terms are often highlighted in green and counts in
+                # light gray. A darkened red channel improves the OCR contrast.
+                red = results.getchannel("R")
+                results = red.point(lambda v: max(0, 255 - (255 - v) * 1.75)).convert("RGB")
+            matches, saw_groups = _search_results(self.lines(results), name)
+            seen_section |= saw_groups
+            # Include labels high on the screen, but never tap in the search box.
+            matches = [(x, y + RESULTS_BOX[1]) for x, y in matches if y + RESULTS_BOX[1] >= 330]
             if len(matches) > 1:
-                raise RuntimeError("搜到多个同名群。" + RETRY)
+                return self._manual_result(name, "有多个可能匹配的群，未自动选择。")
             if matches:
-                x, y = matches[0]
-                return x, y + 330
-        raise RuntimeError("搜索结果中未识别到完全匹配的群聊。" + RETRY)
+                return matches[0]
+        why = "群聊列表中未匹配到目标群。" if seen_section else "未识别到群聊分区。"
+        return self._manual_result(name, why)
+
+    def _manual_result(self, name: str, reason: str) -> None:
+        # No further taps. Allow a desktop user to pick the row on the phone.
+        # _search still verifies the chat title, membership suffix and toolbar.
+        if self.search_progress:
+            for remaining in range(15, 0, -1):
+                self.search_progress(name, f"请在手机上点开目标群（{remaining} 秒）。{reason}")
+                self._wait(1.0)
+                activity = self._focus()
+                if activity in (MAIN, CHAT):
+                    return None
+                if activity != SEARCH:
+                    raise RuntimeError("微信搜索页面已切换，已停止。" + RETRY)
+        raise RuntimeError(reason + RETRY)
 
     def _enter_full_name(self, name: str) -> None:
         self._require(SEARCH)
@@ -267,8 +372,10 @@ class Phone:
         if "搜索" not in _normal(hint):
             raise RuntimeError("未确认微信搜索框为空。" + RETRY)
         self._enter_full_name(name)
-        x, y = self._find_result(name)
-        self._input(SEARCH, "tap", str(x), str(y))
+        result = self._find_result(name)
+        if result is not None:
+            x, y = result
+            self._input(SEARCH, "tap", str(x), str(y))
         for delay in (0.8, 0.7):
             self._wait(delay)
             activity = self._focus()
@@ -276,7 +383,7 @@ class Phone:
                 image = self._capture(activity)
                 if self.verify_title(image, name):
                     return self._attach(image, activity)
-        raise RuntimeError("群标题或人数未通过核对。" + RETRY)
+        raise RuntimeError("群标题或人数未通过核对，未采集。请按聊天页顶部的完整群名填写，不含人数。")
 
     def open_group(self, name: str) -> Image.Image:
         self._activity = ""
