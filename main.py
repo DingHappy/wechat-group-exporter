@@ -18,7 +18,7 @@ def offline_test(app):
 
     from capture import add_page
     from local_ocr import WindowsOCR
-    from phone import Phone, _query
+    from phone import Phone
     from PIL import Image, ImageDraw, ImageFont
     from report import write_report
 
@@ -33,7 +33,6 @@ def offline_test(app):
         app.processEvents()
         assert len(window.selected()) == 2
         window.close()
-        assert _query(group) == "daochuceshiqun"
         picture = Image.new("RGB", (1156, 2510), "#ededed")
         brush = ImageDraw.Draw(picture)
         font = ImageFont.truetype("msyh.ttc", 48)

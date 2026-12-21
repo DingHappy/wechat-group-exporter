@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import re
 import subprocess
@@ -11,11 +12,12 @@ from collections.abc import Callable, Iterable
 
 import numpy as np
 from PIL import Image, ImageOps
-from pypinyin import lazy_pinyin
 
 SIZE = (1156, 2510)
 MAIN = "com.tencent.mm.ui.LauncherUI"
 SEARCH = "com.tencent.mm.plugin.fts.ui.FTSMainUI"
+IME_PACKAGE = "io.github.groupchat.exportime"
+IME = IME_PACKAGE + "/.ExportIme"
 CHAT = "com.tencent.mm.ui.chatting.ChattingUI"
 TITLE = (155, 143, 1005, 279)
 TOOLS = (10, 2300, 110, 2425)
@@ -33,15 +35,6 @@ def _group(text: str, name: str) -> bool:
     return bool(match and match[1] == _normal(name))
 
 
-def _query(name: str) -> str:
-    prefix = re.match(r"[A-Za-z0-9]{3,}", name)
-    if prefix:
-        return prefix[0][:40]
-    # Only ASCII letters and digits may reach the remote shell.
-    pinyin = "".join(lazy_pinyin(name))
-    return re.sub("[^A-Za-z0-9]", "", pinyin)[:60]
-
-
 def _results(lines: Iterable[Line], name: str) -> list[tuple[int, int]]:
     matches = []
     in_groups = False
@@ -49,7 +42,7 @@ def _results(lines: Iterable[Line], name: str) -> list[tuple[int, int]]:
         if x < 160:
             # Avatars can also be recognized as text at the left margin.
             section = _normal(text)
-            if section == "群聊":
+            if section in {"群聊", "最常使用"}:
                 in_groups = True
             elif section in {
                 "联系人",
@@ -59,6 +52,7 @@ def _results(lines: Iterable[Line], name: str) -> list[tuple[int, int]]:
                 "文件",
                 "功能",
                 "服务",
+                "关注的服务号",
                 "搜索网络结果",
             }:
                 in_groups = False
@@ -194,10 +188,43 @@ class Phone:
                 return x, y + 330
         raise RuntimeError("搜索结果中未识别到完全匹配的群聊。" + RETRY)
 
+    def _enter_full_name(self, name: str) -> None:
+        self._require(SEARCH)
+        if IME not in self._shell("ime", "list", "-a", "-s").splitlines():
+            raise RuntimeError("手机缺少群聊导出输入助手。" + RETRY)
+        previous = self._shell("settings", "get", "secure", "default_input_method")
+        if not re.fullmatch(r"[\w.]+/[\w.$]+", previous):
+            raise RuntimeError("无法确定当前输入法，已停止搜索。")
+        enabled = IME in self._shell("ime", "list", "-s").splitlines()
+        payload = base64.b64encode(name.encode("utf-8")).decode("ascii")
+        try:
+            if not enabled:
+                self._shell("ime", "enable", IME)
+            self._shell("ime", "set", IME)
+            for delay in (0.45, 0.45, 0.65):
+                self._wait(delay)
+                self._require(SEARCH)
+                reply = self._shell(
+                    "am", "broadcast", "-a", IME_PACKAGE + ".INSERT",
+                    "-p", IME_PACKAGE, "--es", "payload", payload,
+                )
+                if re.search(r"\bresult=1\b", reply):
+                    return
+            raise RuntimeError("完整群名未能输入微信搜索框。" + RETRY)
+        finally:
+            commands = [("set", previous)]
+            if not enabled and previous != IME:
+                commands.append(("disable", IME))
+            for command, value in commands:
+                result = subprocess.run(
+                    [self.adb_path, "-s", self.serial, "shell", "ime", command, value],
+                    capture_output=True, timeout=15, check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if result.returncode:
+                    raise RuntimeError("恢复原输入法失败，请检查手机的输入法设置。")
+
     def _search(self, name: str) -> Image.Image:
-        query = _query(name)
-        if not query:
-            raise RuntimeError("群名缺少可搜索的拼音或数字。" + RETRY)
         self._input(MAIN, "tap", "960", "212")
         self._wait(0.75)
         screen = self._capture(SEARCH)
@@ -208,7 +235,7 @@ class Phone:
             hint = "".join(row[0] for row in self.lines(high_contrast))
         if "搜索" not in _normal(hint):
             raise RuntimeError("未确认微信搜索框为空。" + RETRY)
-        self._input(SEARCH, "text", query)
+        self._enter_full_name(name)
         x, y = self._find_result(name)
         self._input(SEARCH, "tap", str(x), str(y))
         for delay in (0.8, 0.7):

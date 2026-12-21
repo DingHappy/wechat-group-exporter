@@ -5,11 +5,30 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from local_ocr import WindowsOCR
-from phone import CHAT, MAIN, SEARCH, Phone, _query, _results
+from phone import CHAT, MAIN, SEARCH, Phone, _results
 from PIL import Image, ImageDraw, ImageFont
 
 
+def check_frequent_results():
+    name = "123模拟运营群"
+    rows = [
+        ("最常使用", 48, 48, 203, 84),
+        (name + "(16)", 209, 200, 711, 243),
+        ("关注的服务号", 48, 380, 271, 424),
+        (name + "(16)", 209, 440, 711, 483),
+    ]
+    assert _results(rows, name) == [(460, 221)]
+
+
+check_frequent_results()
+
+
 class Simulator(Phone):
+    def _enter_full_name(self, name):
+        assert self.activity == SEARCH
+        assert name in self.names
+        self.search = self.group = name
+
     def __init__(self, ocr):
         super().__init__("SIMULATED", ocr.lines, threading.Event())
         self.activity = MAIN
@@ -61,9 +80,6 @@ class Simulator(Phone):
         elif self.activity == MAIN and action == ("tap", "960", "212"):
             self.activity = SEARCH
             self.search = ""
-        elif self.activity == SEARCH and action[0] == "text":
-            self.search = action[1]
-            self.group = self.names[[_query(n) for n in self.names].index(self.search)]
         elif self.activity == SEARCH and action[0] == "tap" and 480 < int(action[2]) < 610:
             self.activity = CHAT
         elif self.activity == CHAT and action[0] == "swipe":
