@@ -43,6 +43,9 @@ QPlainTextEdit, QLineEdit, QSpinBox {
   background: #FAFCFC; border: 1px solid #CFDCDC; border-radius: 8px; padding: 8px;
   selection-background-color: #087E69; color: #183533; }
 QLineEdit { font-size: 13px; }
+QComboBox#recognition { color: #08795F; background-color: #E6F6F1; font-size: 13px;
+  padding-left: 6px; font-weight: 600; }
+QComboBox#recognition:disabled { color: #68807E; background-color: #EDF2F2; }
 QPlainTextEdit:focus, QSpinBox:focus { border: 1px solid #009577; background: #FFFFFF; }
 QPlainTextEdit:disabled, QLineEdit:disabled, QSpinBox:disabled { color: #99AAAA; }
 QScrollArea, QWidget#list { background: transparent; border: none; }

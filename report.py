@@ -305,10 +305,84 @@ class Spreadsheet:
             self.sheet.autofilter(2, 0, 3 + (self.count - 1) % SHEET_ROWS, 6)
 
 
-def _local_items(pages, notify, staging):
+@dataclass(frozen=True)
+class PreviewImage:
+    path: Path
+    digest: bytes
+    block_count: int
+
+    def read(self) -> bytes:
+        data = self.path.read_bytes()
+        if hashlib.sha256(data).digest() != self.digest:
+            raise ValueError("预览图片已更改，已停止上传。")
+        return data
+
+
+@dataclass(frozen=True)
+class GroupPreview:
+    group: str
+    screens: int
+    images: tuple[PreviewImage, ...]
+
+
+@dataclass
+class BatchTranscript:
+    preview: GroupPreview
+    results: list[list[Message]]
+
+
+def prepare_preview(group, pages, folder, notify, stop) -> GroupPreview:
+    """Pack non-overlapping chat blocks oldest first, keeping each bubble intact."""
+    images = []
+    chunks = []
+    gap = 32
+    height = gap
+
+    def flush():
+        canvas = Image.new("RGB", (CHAT_BOX[2], max(320, height)), (BACKGROUND,) * 3)
+        top = gap
+        for pixels in chunks:
+            canvas.paste(Image.fromarray(pixels), (0, top))
+            top += len(pixels) + gap
+        path = folder / f"preview-{len(images):06d}.png"
+        canvas.save(path, compress_level=3)
+        images.append(PreviewImage(path, hashlib.sha256(path.read_bytes()).digest(), len(chunks)))
+
+    for block in _blocks(pages, notify):
+        if stop.is_set():
+            raise InterruptedError
+        if chunks and height + len(block.pixels) + gap > PAGE_HEIGHT:
+            flush()
+            chunks.clear()
+            height = gap
+        chunks.append(block.pixels)
+        height += len(block.pixels) + gap
+    if chunks:
+        flush()
+    return GroupPreview(group, len(pages), tuple(images))
+
+
+def _batch_items(batch, pages, notify, staging):
+    # Only a contiguous prefix can have succeeded. Count source blocks, not
+    # model rows: a sheet may contain timestamps, quotes and repeated messages.
+    consumed = 0
+    for i, messages in enumerate(batch.results):
+        image = batch.preview.images[i]
+        path = f"图片/华数{i + 1:06d}.png"
+        (staging / path).write_bytes(image.read())
+        for item in messages:
+            yield item, path
+        consumed += image.block_count
+    if len(batch.results) < len(batch.preview.images):
+        yield from _local_items(pages, notify, staging, skip=consumed)
+
+
+def _local_items(pages, notify, staging, *, skip=0):
     notify("正在加载本地文字识别模型")
     ocr = Recognizer()
     for number, block in enumerate(_blocks(pages, notify), 1):
+        if number <= skip:
+            continue
         path = f"图片/{number:06d}.png"
         Image.fromarray(block.pixels).save(staging / path, compress_level=3)
         yield _read(block, ocr), path
@@ -317,6 +391,7 @@ def _local_items(pages, notify, staging):
 def write_report(
     folder: Path, group: str, pages: list[Page], reason: str, notify: Callable[[str], None],
     *, cloud_items: list[Message] | None = None,
+    cloud_batch: BatchTranscript | None = None,
 ) -> dict:
     """Write Excel, Markdown and evidence into a fresh per-group directory."""
     if not pages:
@@ -329,7 +404,16 @@ def write_report(
     if any(path.exists() for path in (xlsx, md, pictures)):
         raise FileExistsError("导出目录中已有同名记录，请选择新的文件夹。")
     date = datetime.fromtimestamp(Path(pages[0][0]).stat().st_mtime).strftime("%Y-%m-%d %H:%M")
-    source = "本地 OCR" if cloud_items is None else "华数 DeepSeek V4.1 Flash 视觉模型"
+    source = "本地 OCR"
+    if cloud_items is not None or cloud_batch is not None:
+        source = "华数 DeepSeek V4.1 Flash"
+    if cloud_batch is not None:
+        preview = cloud_batch.preview
+        if cloud_items is not None or preview.group != group or preview.screens != len(pages):
+            raise ValueError("预览与本次导出的群聊不一致。")
+        done = len(cloud_batch.results)
+        if done < len(preview.images):
+            source += f"（前 {done} 张）与本地 OCR（其余部分）"
     context = (
         f"采集于 {date}，共 {len(pages)} 屏。{reason.rstrip('。')}。\n"
         f"时间沿用微信的分组标记，文字与昵称由{source}识别，可能有错漏。请保留同目录的「图片」文件夹。"
@@ -338,11 +422,13 @@ def write_report(
     with tempfile.TemporaryDirectory(dir=folder, prefix="整理中-") as temp:
         staging = Path(temp)
         (staging / pictures.name).mkdir()
-        if cloud_items is None:
+        if cloud_batch is not None:
+            items = _batch_items(cloud_batch, pages, notify, staging)
+        elif cloud_items is None:
             items = _local_items(pages, notify, staging)
         else:
             if len(pages) != 1:
-                raise ValueError("云端识别仅支持单屏。")
+                raise ValueError("单屏预览与截图数量不一致。")
             with Image.open(pages[0][0]) as screen:
                 screen.crop(CHAT_BOX).save(staging / "图片/画面.png")
             items = ((item, "图片/画面.png") for item in cloud_items)
@@ -367,7 +453,8 @@ def write_report(
                 doc.write(
                     f"**{_escape(item.sender)}**　{_escape(item.text)}{review}　[原图]({path})\n\n"
                 )
-                if cloud_items is None and item.kind in ("边界片段", "图文或其他"):
+                if (cloud_items is None and not path.startswith("图片/华数")
+                        and item.kind in ("边界片段", "图文或其他")):
                     doc.write(f"![消息 {table.count}]({path})\n\n")
             if not table.count:
                 with Image.open(pages[0][0]) as screen:

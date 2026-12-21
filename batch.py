@@ -72,14 +72,52 @@ def explain(exc):
     return f"操作中断（{type(exc).__name__}）"
 
 
-def run_job(job, phone, stop, emit, writer=None, *, approve_image=None):
+def _transcribe_group(group, pages, temp, stop, tell, approve):
+    """Return the paid prefix, if any. Never retry an uncertain request."""
+    from deepseek_vision import transcribe
+    from report import BatchTranscript, prepare_preview
+
+    try:
+        preview = prepare_preview(group, pages, temp, tell, stop)
+    except InterruptedError:
+        return None, ""
+    except OSError:
+        return None, "预览生成失败，已改用本地 OCR。"
+    if stop.is_set() or not preview.images:
+        return None, ""
+    total = len(preview.images)
+    tell(f"请确认本群的 {total} 张预览图")
+    key = approve(preview)
+    if not key or stop.is_set():
+        tell("本群未上传，正在使用本地 OCR")
+        return None, ""
+
+    results = []
+    warning = ""
+    for i, image in enumerate(preview.images, 1):
+        if stop.is_set():
+            break
+        tell(f"华数 DeepSeek 正在识别第 {i} / {total} 张")
+        try:
+            png = image.read()
+            if stop.is_set():
+                break
+            results.append(transcribe(png, key))
+        except (OSError, ValueError, RuntimeError):
+            warning = f"第 {i} / {total} 张识别失败，已停止上传。本张及后续内容改用本地 OCR。"
+            tell(warning)
+            break
+    return BatchTranscript(preview, results) if results else None, warning
+
+
+def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_group=None):
     """Emit (event, group name, detail) to the UI, without logging chat text."""
     if writer is None:
         from report import write_report
 
         writer = write_report
-    if job.deepseek and (not job.current_only or approve_image is None):
-        raise ValueError("云端识别需要单屏预览和确认。")
+    if job.deepseek and not callable(approve_image if job.current_only else approve_group):
+        raise ValueError("云端识别需要预览和确认。")
     model = phone.connect()
     emit("device", "", model)
     if stop.is_set():
@@ -137,7 +175,19 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None):
                     reason = f"{problem.rstrip('。')}。已导出此前对齐的 {len(pages)} 屏。"
                 tell(f"正在整理 {len(pages)} 屏")
                 result_folder.mkdir(mode=0o700)
-                report = writer(result_folder, group, pages, reason, tell)
+                options = {}
+                if job.deepseek and not stop.is_set():
+                    transcript, warning = _transcribe_group(
+                        group, pages, temp, stop, tell, approve_group
+                    )
+                    if transcript:
+                        options["cloud_batch"] = transcript
+                    if warning:
+                        reason = f"{reason.rstrip('。')}。{warning}"
+                        emit("fallback", group, warning)
+                if options:
+                    tell("正在生成 Excel、Markdown 和对照截图")
+                report = writer(result_folder, group, pages, reason, tell, **options)
             except Exception as exc:
                 if not pages:
                     shutil.rmtree(temp, ignore_errors=True)

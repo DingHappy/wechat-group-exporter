@@ -13,6 +13,7 @@ from PySide6.QtGui import QDesktopServices, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
@@ -209,25 +210,70 @@ class KeyDialog(QDialog):
             super().reject()
 
 
-def confirm_image(parent, png):
-    """Preview the image before resolving the credential and uploading it."""
-    screen = QPixmap()
-    if not screen.loadFromData(png, "PNG"):
-        return ""
+def confirm_image(parent, preview):
+    """Approve one screen or the exact set of prepared images for one group."""
+    from report import GroupPreview
+
+    batch = isinstance(preview, GroupPreview)
+    count = len(preview.images) if batch else 1
     dialog = QDialog(parent)
-    dialog.setWindowTitle("DeepSeek Flash · 单屏预览")
+    dialog.setWindowTitle("华数 DeepSeek V4.1 Flash · " + ("本群预览" if batch else "单屏预览"))
     layout = QVBoxLayout(dialog)
-    layout.setContentsMargins(20, 20, 20, 20)
-    note = label("确认后会将下方图片上传至 token.wasu.cn，按 API 用量计费。"
-                 "图中可能包含头像、昵称和聊天内容。请确认你有权上传。", "tip")
+    layout.setContentsMargins(20, 18, 20, 18)
+    if batch:
+        title = label(preview.group, "section")
+        title.setWordWrap(True)
+        title.setFixedWidth(430)
+        title.ensurePolished()
+        title.setMinimumHeight(title.sizeHint().height())
+        layout.addWidget(title)
+    scope = f"本群 {preview.screens} 屏整理为 {count} 张图，最多请求 {count} 次。" if batch else ""
+    note = label(scope + "确认后将预览图上传至 token.wasu.cn，按用量计费。"
+                 "图片可能包含头像、昵称和聊天内容，请确认你有权上传。", "tip")
     note.setWordWrap(True)
     note.setFixedWidth(430)
+    note.ensurePolished()
+    note.setMinimumHeight(note.sizeHint().height())
     layout.addWidget(note)
-    preview = label("")
-    height = max(200, min(540, dialog.screen().availableGeometry().height() - 320))
-    preview.setPixmap(screen.scaledToHeight(height, Qt.SmoothTransformation))
-    preview.setAlignment(Qt.AlignCenter)
-    layout.addWidget(preview)
+    picture = label("")
+    height = max(160, min(540, dialog.screen().availableGeometry().height() - 365))
+    picture.setFixedSize(430, height)
+    picture.setAlignment(Qt.AlignCenter)
+    layout.addWidget(picture)
+    index = 0
+    if count > 1:
+        nav = row(layout)
+        prev = button("上一张", lambda: show(index - 1), "soft")
+        following = button("下一张", lambda: show(index + 1), "soft")
+        counter = label("", "key")
+        nav.addStretch()
+        nav.addWidget(prev)
+        nav.addWidget(counter)
+        nav.addWidget(following)
+        nav.addStretch()
+
+    def show(position):
+        nonlocal index
+        screen = QPixmap()
+        try:
+            png = preview.images[position].read() if batch else preview
+            if not screen.loadFromData(png, "PNG"):
+                raise ValueError
+        except (OSError, ValueError):
+            QMessageBox.warning(dialog, "预览失败", "无法核对图片，本次不上传。")
+            dialog.reject()
+            return False
+        index = position
+        picture.setPixmap(screen.scaled(picture.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        if count > 1:
+            prev.setEnabled(index > 0)
+            following.setEnabled(index < count - 1)
+            counter.setText(f"{index + 1} / {count}")
+        return True
+
+    if not show(0):
+        dialog.deleteLater()
+        return ""
     secret = QLineEdit()
     secret.setEchoMode(QLineEdit.Password)
     try:
@@ -242,8 +288,9 @@ def confirm_image(parent, png):
     layout.addWidget(secret)
     actions = row(layout)
     actions.addStretch()
-    cancel = button("取消", dialog.reject)
-    accept = button("上传此图并识别", dialog.accept, "primary")
+    cancel = button("改用本地 OCR" if batch else "取消", dialog.reject)
+    accept = button(f"上传本群 {count} 张并识别" if batch else "上传此图并识别",
+                    dialog.accept, "primary")
     accept.setAutoDefault(False)
     cancel.setDefault(True)
     actions.addWidget(cancel)
@@ -285,8 +332,10 @@ class Worker(QThread):
                 return False
         return self.chat_approved and not self.stop.is_set()
 
-    def approve_image(self, png):
-        self.preview.emit(png)
+    def approve_image(self, preview):
+        self.key = ""
+        self.decision.clear()
+        self.preview.emit(preview)
         while not self.decision.wait(0.2):
             if self.stop.is_set():
                 return ""
@@ -306,7 +355,8 @@ class Worker(QThread):
                 else:
                     phone.confirm_chat = self.confirm_chat
                     phone.batch_targets = self.job.groups
-                    run_job(self.job, phone, self.stop, self.event.emit, approve_image=self.approve_image)
+                    run_job(self.job, phone, self.stop, self.event.emit,
+                            approve_image=self.approve_image, approve_group=self.approve_image)
         except InterruptedError:
             self.event.emit("end", "", "已停止")
         except Exception as exc:
@@ -515,20 +565,36 @@ class Window(QWidget):
 
 
     def build_options(self, right):
+        right.setSpacing(8)
         heading = row(right)
         heading.addWidget(label("导出设置", "section"))
         heading.addStretch()
         self.key_settings = button("华数 API Key 设置", self.configure_key, "link")
         self.key_settings.setVisible(sys.platform in ("darwin", "win32"))
         heading.addWidget(self.key_settings)
+        engine = row(right, 8)
+        engine.addWidget(label("聊天记录识别", "key"))
+        self.recognition = QComboBox()
+        self.recognition.setObjectName("recognition")
+        self.recognition.setAccessibleName("聊天记录识别")
+        self.recognition.addItem("本地 OCR（免费）", False)
+        self.recognition.addItem("华数 DeepSeek V4.1 Flash（付费）", True)
+        self.recognition.ensurePolished()
+        width = self.recognition.fontMetrics().horizontalAdvance(self.recognition.itemText(1))
+        self.recognition.setMinimumSize(width + 34, 34)
+        self.recognition.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.recognition.setCursor(Qt.PointingHandCursor)
+        engine.addWidget(self.recognition, 1)
+        rule(right)
         right.addWidget(label("每个群的采集范围", "key"))
         self.all_pages = QRadioButton("全部可加载记录")
         self.limited = QRadioButton("最近")
         self.options = QButtonGroup(self)
         self.options.addButton(self.all_pages)
         self.options.addButton(self.limited)
-        right.addWidget(self.all_pages)
         size = row(right, 8)
+        size.addWidget(self.all_pages)
+        size.addStretch()
         size.addWidget(self.limited)
         self.limit = QSpinBox()
         self.limit.setRange(1, 99999)
@@ -545,7 +611,6 @@ class Window(QWidget):
         (self.limited if limit else self.all_pages).setChecked(True)
         size.addWidget(self.limit)
         size.addWidget(label("屏", "key"))
-        size.addStretch()
         rule(right)
         files = row(right)
         files.addWidget(label("每群单独保存", "key"))
@@ -571,12 +636,21 @@ class Window(QWidget):
         self.set_path(saved_dir if isinstance(saved_dir, str) and saved_dir else str(default))
         right.addWidget(self.path)
         right.addStretch()
-        tip = label(
-            "请使用竖屏、浅色模式和默认字号。先在手机上打开群聊，点击「仅导出当前屏」核对识别效果，无需添加群名。",
-            "tip",
+        self.engine_tip = label("", "tip")
+        self.engine_tip.setWordWrap(True)
+        self.engine_tip.setMinimumHeight(58)
+        right.addWidget(self.engine_tip)
+        self.recognition.currentIndexChanged.connect(self.update_engine)
+        self.update_engine()
+
+    def update_engine(self):
+        cloud = self.recognition.currentData()
+        self.recognition.setToolTip(self.recognition.currentText())
+        self.engine_tip.setText(
+            "每群采集完先预览，确认后上传至华数识别并生成文件。按用量计费。"
+            if cloud else
+            "每群采集完在本机识别并生成文件。请使用竖屏、浅色模式和默认字号。"
         )
-        tip.setWordWrap(True)
-        right.addWidget(tip)
 
     def build_footer(self, bottom):
         line = row(bottom, 12)
@@ -739,17 +813,19 @@ class Window(QWidget):
         dialog = KeyDialog(self)
         if dialog.exec() == QDialog.Accepted:
             self.status.setText("华数 API Key 已保存")
-            self.set_detail("DeepSeek 读屏将使用本地配置文件中的密钥。")
+            self.set_detail("选择华数识别时会使用本地配置文件中的密钥。")
         dialog.deleteLater()
 
-    def save_current(self, *, deepseek=False):
+    def save_current(self, *, deepseek=None):
+        if deepseek is None:
+            deepseek = self.recognition.currentData()
         self.launch(Job((), Path(self.path.text()), 1, current_only=True, deepseek=deepseek))
 
-    def approve_image(self, png):
+    def approve_image(self, preview):
         worker = self.worker
         try:
             if worker and not worker.stop.is_set():
-                worker.key = confirm_image(self, png)
+                worker.key = confirm_image(self, preview)
         finally:
             if worker:
                 worker.decision.set()
@@ -787,13 +863,14 @@ class Window(QWidget):
                 self.selected(),
                 Path(self.path.text()),
                 self.limit.value() if self.limited.isChecked() else 0,
+                deepseek=self.recognition.currentData(),
             )
             self.launch(job)
 
     def busy(self, value):
         self.history_list.setEnabled(not value)
         for w in [self.editor, self.browse, self.detect, self.snapshot, self.cloud, self.key_settings, self.order_preview,
-                  self.all_pages, self.limited]:
+                  self.all_pages, self.limited, self.recognition]:
             w.setEnabled(not value)
         self.all_button.setEnabled(not value and bool(self.entries))
         self.limit.setEnabled(not value and self.limited.isChecked())
@@ -866,6 +943,8 @@ class Window(QWidget):
             self.status.setText("任务中断")
             self.set_detail(text)
             self.messages.append(text)
+        elif event == "fallback":
+            self.messages.append(name + "　" + text)
         elif event == "progress":
             self.status.setText(
                 f"{self.finished_groups + 1} / {len(self.worker.job.groups)}   {name}"
