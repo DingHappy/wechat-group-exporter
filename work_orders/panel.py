@@ -192,8 +192,9 @@ class OrderDialog(QWidget):
         self.open_folder = button("打开目录", self.show_folder, "link")
         self.dismiss = button("返回首页" if self.parent() is not None else "关闭", self.reject)
         self.generate = button("付费识别", self.start, "primary")
+        self.generate.setToolTip("华数 DeepSeek 分析聊天文字。下载的照片和仪表读数仍在本机识别。")
         self.local = button("本地识图与测量", lambda: self.start(local=True), "soft")
-        self.local.setToolTip("免费提取菜单、加饭、少盐及相关回复，并在本机识别餐食照片、体温、血压和心率。")
+        self.local.setToolTip("在本机免费提取菜单、相关回复和仪表读数。餐食照片可以在工单中关联。")
         for w in (self.undo, self.open_folder, self.dismiss, self.local, self.generate, self.followup):
             actions.addWidget(w)
         self.group.textChanged.connect(self.update_buttons)
@@ -233,14 +234,14 @@ class OrderDialog(QWidget):
         notes.addWidget(label("识别前核对", "section"))
         for title, desc in (
             ("消息范围", "每次分析一个群，最多 500 条、6 万字。"),
-            ("本地识图与测量", "免费提取菜单、加饭、少盐及相关回复，识别餐食照片、体温、血压和心率。导入 Excel 时请保留旁边的「图片」文件夹。"),
+            ("本地识图与测量", "免费提取菜单、相关回复、体温、血压和心率。导入 Excel 时请保留旁边的「图片」文件夹。餐食照片可在工单中关联。"),
             ("核对测量", "每次测量单独保存。对照原图确认，未测项目留空。"),
             ("付费识别", "点击「付费识别」会将正文、时间和发言人代号发至华数 DeepSeek V4.1 Flash，按用量计费。请先检查个人信息。"),
             ("本地核对", "群名作为客户，按提出需求的原话填写群昵称。可在工单中修改，核对后可单独提交跟进。")):
             notes.addWidget(label(title, "name"))
             notes.addWidget(label(desc, "lead", True))
         notes.addStretch()
-        notes.addWidget(label("两种方式都在本机分析照片，不上传图片。", "tip", True))
+        notes.addWidget(label("DeepSeek 只分析聊天文字。两种方式都在本机识别仪表照片。", "tip", True))
 
     def _build_review(self):
         self.review_page = QWidget()

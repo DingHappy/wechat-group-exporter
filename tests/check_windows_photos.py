@@ -6,7 +6,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
@@ -93,10 +93,40 @@ def replay(reader, name):
         return count
 
 
+def check_meter():
+    """Use a synthetic display and the real bundled OCR without the OS language pack."""
+    from work_orders import photo_review
+    from work_orders.meter_ocr import read_display
+    from work_orders.vitals import draft, reading
+
+    with tempfile.TemporaryDirectory() as folder:
+        album = Path(folder) / "图片" / "聊天图片"
+        album.mkdir(parents=True)
+        photo = album / "微信图片-0001.png"
+        with Image.open(Path(__file__).with_name("meter_display.png")) as image:
+            image.rotate(-9, expand=True, fillcolor=255,
+                         resample=Image.Resampling.BICUBIC).save(photo)
+            unlabeled = image.copy()
+        messages = [dict(id=1, sender="A", time="08:12", text="聊天图片", photo=photo.name),
+                    dict(id=2, sender="A", time="08:12", text="今日测量")]
+        with patch.object(photo_review, "LocalOCR") as native:
+            lines = native.return_value.__enter__.return_value.lines
+            lines.side_effect = RuntimeError("No system OCR")
+            result = photo_review.analyze(dict(messages=messages, orders=[]), folder)
+            assert result["vital_signs"] == [draft(1, reading(128, 76, heart_rate=82), "图片")]
+            assert messages[0]["photo_kind"] == "血压计"
+            lines.assert_not_called()
+        for x in (110, 370, 610):
+            unlabeled.paste(192, (x-50, 160, x, 211))
+        assert read_display(unlabeled) is None
+        print("PHOTO meter: tilted display, pressure + pulse draft, unlabeled rejection passed")
+
+
 if __name__ == "__main__":
     baseline = len(sys.argv) == 2
     assert replay(merged_reader(), "merged OCR " + ("baseline" if baseline else "current")) == int(not baseline)
     if sys.platform == "win32" and not baseline:
+        check_meter()
         with WindowsOCR() as engine:
             try:
                 lines = engine.lines(make_scene()[2])

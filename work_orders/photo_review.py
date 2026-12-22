@@ -154,6 +154,14 @@ def recognize(data, hint, reader):
     with Image.open(io.BytesIO(data)) as raw:
         raw.thumbnail((1500, 1500))
         picture = ImageOps.exif_transpose(raw).convert("RGB")
+    if sys.platform == "win32":
+        # Windows line OCR can merge separate fields and drop their labels.
+        # Inspect the original pixels before relying on the system language pack.
+        from work_orders.meter_ocr import read_display
+
+        display = read_display(picture)
+        if display is not None:
+            return display
     first = reader.lines(picture)
     text = " ".join(t[0] for t in first)
     if not (MEASUREMENT_HINT.search(hint) or re.search(

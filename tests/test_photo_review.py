@@ -13,12 +13,38 @@ from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton
 
 from work_orders import intake, photo_review
+from work_orders.meter_ocr import _agree, read_display
 from work_orders.panel import OrderDialog
 from work_orders.review_store import CONFIRMED, PENDING, Review, history
 from work_orders.vitals import from_message, reading, validate_reading
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_lcd_requires_agreement_across_distinct_views(self):
+        full = (128, 76, 82)
+        self.assertIsNone(_agree([full]))
+        self.assertIsNone(_agree([full, full, (128, 75, 82)]))
+        self.assertEqual(_agree([full, (128, 76, 81)]), reading(128, 76))
+        self.assertEqual(_agree([full, (128, 76, None)]), reading(128, 76))
+        self.assertEqual(_agree([full, full]), reading(128, 76, heart_rate=82))
+
+    def test_single_rotation_is_not_enough(self):
+        values = iter([(128, 76, 82)] + [None] * 24)
+        with patch("work_orders.meter_ocr.Recognizer"), patch(
+                "work_orders.meter_ocr._read_frame", side_effect=values):
+            self.assertEqual(read_display(Image.new("L", (50, 20))), ("血压计", None))
+
+    def test_windows_keeps_native_fallback_for_other_photos(self):
+        from unittest.mock import Mock
+
+        with patch.object(photo_review, "sys", platform="win32"), patch(
+                "work_orders.meter_ocr.read_display", return_value=None):
+            reader = Mock()
+            reader.lines.return_value = [("体温 36.5℃", 10, 20, 110, 40)]
+            data = Path(__file__).with_name("meter_display.png").read_bytes()
+            self.assertEqual(photo_review.recognize(data, "", reader),
+                             ("体温计", reading(temperature=36.5)))
+
     def test_measurements_are_independent(self):
         self.assertEqual(from_message("血压 123/72，体温 36.5℃，脉搏 83"), [reading(123, 72, 36.5, 83)])
         self.assertEqual(from_message("高压130，低压80；复测血压125/77"),
