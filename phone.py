@@ -233,6 +233,7 @@ class Phone:
     ):
         self.adb_path = adb_path
         self.lines = lines
+        self.search_ocr = None
         self.stop = stop
         self.serial = ""
         self.search_progress: Callable[[str, str], None] | None = None
@@ -354,7 +355,13 @@ class Phone:
         self._shell("input", command, *values)
 
     def _headings(self, im: Image.Image) -> list[str]:
-        return [_normal(row[0]) for row in _visual_lines(self.lines(im.crop(TITLE)))]
+        crop = im.crop(TITLE)
+        names = [_normal(row[0]) for row in _visual_lines(self.lines(crop))]
+        if self.search_ocr is not None:
+            title = _normal(self.search_ocr.title(crop))
+            if title and title not in names:
+                names.append(title)
+        return names
 
     def _matches_target(self, text: str, name: str) -> bool:
         if not _chat_title(text, name):
@@ -444,24 +451,43 @@ class Phone:
             # group with a member count after seeing the full query on-screen.
             lines = list(self.lines(results))
             full_query = False
-            if not code and attempt and any(_truncated_group(_normal(row[0]), _normal(name))
-                                            for row in _visual_lines(lines, search=True)):
+            if self.search_ocr is not None:
+                if self._field_state(screen, code or name) != "target":
+                    continue
+                full_query = not code
+            elif not code and attempt and any(
+                _truncated_group(_normal(row[0]), _normal(name))
+                for row in _visual_lines(lines, search=True)
+            ):
                 for left in (110, 180):
                     field = screen.crop((left, 120, 1090, 332))
                     if _normal("".join(row[0] for row in self.lines(field))) == _normal(name):
                         full_query = True
                         break
             matches, saw_groups = _search_results(lines, name, code=code, full_query=full_query)
+            if self.search_ocr is not None:
+                isolated = self.search_ocr.rows(screen.crop(RESULTS_BOX), lines)
+                recovered, found = _search_results(
+                    isolated, name, code=code, full_query=full_query
+                )
+                saw_groups |= found
+                for x, y in recovered:
+                    if not any(abs(old_y - y) < 36 for _, old_y in matches):
+                        matches.append((x, y))
             seen_section |= saw_groups
             # Include labels high on the screen, but never tap in the search box.
             matches = [(x, y + RESULTS_BOX[1]) for x, y in matches if y + RESULTS_BOX[1] >= 330]
             if len(matches) > 1:
                 return self._manual_result(name, "有多个可能匹配的群，未自动选择。")
             if matches:
-                if code or full_query:
+                if code or full_query or self.search_ocr is not None:
                     _, center = matches[0]
                     row = (165, center - 30, 1000, center + 30)
-                    if self._capture(SEARCH).crop(row).tobytes() != screen.crop(row).tobytes():
+                    current = self._capture(SEARCH)
+                    if current.crop(row).tobytes() != screen.crop(row).tobytes():
+                        continue
+                    if (self.search_ocr is not None
+                            and self._field_state(current, code or name) != "target"):
                         continue
                 return matches[0]
         why = "群聊列表中未匹配到目标群。" if seen_section else "未识别到群聊分区。"
@@ -497,7 +523,7 @@ class Phone:
 
     def _open_manually(self, name: str) -> Image.Image:
         self._request_open(name)
-        return self._finish_open(name)
+        return self._finish_open(name, manual=True)
 
     def _open_from_inbox(self, name: str, image: Image.Image) -> Image.Image:
         if self._has_export_ime():
@@ -535,6 +561,14 @@ class Phone:
             for delay in (0.45, 0.45, 0.65):
                 self._wait(delay)
                 self._require(SEARCH)
+                if self.search_ocr is not None:
+                    # The keyboard switch can outlive the original frame. Never
+                    # append after a lost broadcast acknowledgement.
+                    state = self._field_state(self._capture(SEARCH), name)
+                    if state == "target":
+                        return
+                    if state != "empty":
+                        continue
                 reply = self._shell(
                     "am", "broadcast", "-a", IME_PACKAGE + ".INSERT",
                     "-p", IME_PACKAGE, "--es", "payload", payload,
@@ -555,42 +589,113 @@ class Phone:
                 if result.returncode:
                     raise RuntimeError("恢复原输入法失败，请检查手机的输入法设置。")
 
+    def _field_state(self, screen: Image.Image, query: str) -> str:
+        """Only write to a positively identified empty search field."""
+        text, light = self.search_ocr.field(screen)
+
+        def classify(value):
+            value = _normal(value)
+            if light and value in {"搜索", "搜索本地或网络结果", "搜索本地或网络内容"}:
+                return "empty"
+            if not light and value == _normal(query):
+                return "target"
+            return "unknown"
+
+        state = classify(text)
+        if state != "unknown":
+            return state
+        field = screen.crop((185, 170, 980, 305))
+        for image in (field, ImageOps.autocontrast(field.convert("L")).convert("RGB")):
+            state = classify("".join(row[0] for row in self.lines(image)))
+            if state != "unknown":
+                return state
+        return "unknown"
+
     def _search(self, name: str, *, code: str = "") -> Image.Image:
+        if code and code != _search_code(name, self.batch_targets):
+            raise RuntimeError("群编号无效或重复，已停止自动搜索。")
+        if self.search_ocr is not None and self.search_progress:
+            self.search_progress(name, "正在核对微信搜索框")
         self._input(MAIN, "tap", "960", "212")
         self._wait(0.75)
-        screen = self._capture(SEARCH)
-        field = screen.crop((185, 170, 980, 305))
-        hint = "".join(row[0] for row in self.lines(field))
-        if "搜索" not in _normal(hint):
-            high_contrast = ImageOps.autocontrast(field.convert("L")).convert("RGB")
-            hint = "".join(row[0] for row in self.lines(high_contrast))
-        if "搜索" not in _normal(hint):
-            if code:
-                return self._open_manually(name)
-            raise RuntimeError("未确认微信搜索框为空。" + RETRY)
-        if code:
-            if code != _search_code(name, self.batch_targets):
-                raise RuntimeError("群编号无效或重复，已停止自动搜索。")
+        if self.search_ocr is not None:
+            for delay in (0.0, 0.45, 0.7):
+                self._wait(delay)
+                if self._focus() == MAIN:
+                    continue
+                screen = self._capture(SEARCH)
+                state = self._field_state(screen, code or name)
+                if state == "target":
+                    return self._open_result(name, code)
+                if state == "empty":
+                    # Recheck just before input. A caret may blink between frames.
+                    screen = self._capture(SEARCH)
+                    if self._field_state(screen, code or name) == "empty":
+                        break
+            else:
+                if self.manual_open:
+                    return self._open_manually(name)
+                raise RuntimeError("无法核对微信搜索框，未输入群名。" + RETRY)
+        else:
+            screen = self._capture(SEARCH)
+            field = screen.crop((185, 170, 980, 305))
+            hint = "".join(row[0] for row in self.lines(field))
+            if "搜索" not in _normal(hint):
+                high_contrast = ImageOps.autocontrast(field.convert("L")).convert("RGB")
+                hint = "".join(row[0] for row in self.lines(high_contrast))
+            if "搜索" not in _normal(hint):
+                if code:
+                    return self._open_manually(name)
+                raise RuntimeError("未确认微信搜索框为空。" + RETRY)
             # A changed search field can contain user input. Leave it alone.
-            if self._capture(SEARCH).crop((185, 170, 980, 305)).tobytes() != field.tobytes():
+            if code and self._capture(SEARCH).crop((185, 170, 980, 305)).tobytes() != field.tobytes():
                 return self._open_manually(name)
+        if code:
             self._input(SEARCH, "text", code)
         else:
             self._enter_full_name(name)
+        return self._open_result(name, code)
+
+    def _open_result(self, name: str, code: str) -> Image.Image:
+        if self.search_ocr is not None and self.search_progress:
+            self.search_progress(name, "正在查找匹配的群聊")
         result = self._find_result(name, code=code)
         if result is not None:
             x, y = result
             self._input(SEARCH, "tap", str(x), str(y))
-        return self._finish_open(name, guided=bool(code and result is not None))
+            if self.search_ocr is not None and self.search_progress:
+                self.search_progress(name, "正在核对群聊标题")
+        return self._finish_open(
+            name, guided=bool(code and result is not None), manual=result is None
+        )
 
-    def _finish_open(self, name: str, *, guided=False) -> Image.Image:
-        for delay in (0.8, 0.7, 0.85):
+    def _finish_open(self, name: str, *, guided=False, manual=False) -> Image.Image:
+        previous = None
+        delays = (0.8, 0.7, 0.85)
+        if self.search_ocr is not None:
+            delays += (0.55,)
+        for delay in delays:
             self._wait(delay)
             activity = self._focus()
             image = self._capture(activity) if activity in (MAIN, CHAT) else None
             if (image is not None and self.verify_title(image, name)
                     and self._has_toolbar(image)):
+                if self.search_ocr is not None:
+                    # The composer can still be sliding in after the title is
+                    # visible. Start from two matching, independently checked frames.
+                    box, _ = self._toolbar(image)
+                    current = (activity, box, np.asarray(image.crop(box)))
+                    stable = (previous is not None and current[:2] == previous[:2]
+                              and np.mean(current[2] != previous[2]) <= 0.04)
+                    previous = current
+                    if not stable:
+                        continue
                 return self._attach(image, activity, name)
+            previous = None
+        if self.search_ocr is not None and (previous is not None or activity == SEARCH):
+            if self.manual_open and not manual and activity == SEARCH:
+                return self._open_manually(name)
+            raise RuntimeError("聊天页尚未稳定，未开始采集。" + RETRY)
         if guided:
             return self._open_manually(name)
         if (image is None or not self._has_toolbar(image)

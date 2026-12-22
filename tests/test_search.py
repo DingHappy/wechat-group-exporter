@@ -2,10 +2,11 @@
 
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PIL import Image, ImageDraw
 
+from search_ocr import SearchOCR
 from phone import (
     CHAT, MAIN, RESULTS_BOX, SEARCH, SIZE, TITLE, TOOLS, Phone, _recent_row, _results,
     _search_code, _search_results,
@@ -296,6 +297,126 @@ class NavigationTests(unittest.TestCase):
             self.assertEqual(len(prompts), 1 if cancel else 15)
             self.assertEqual(phone.taps, [(960, 212)])
             self.assertFalse(phone._activity)
+
+
+class WindowsSearchTests(unittest.TestCase):
+    def setUp(self):
+        self.make_phone()
+
+    def make_phone(self):
+        self.phone = SimulatedPhone([])
+        self.reader = self.phone.search_ocr = SearchOCR()
+        self.phone.lines = lambda image: []
+        self.reader._model = Mock()
+        self.reader._model.scan.return_value = ("", 0)
+        self.phone.manual_open = Mock(return_value=False)
+        self.phone._enter_full_name = Mock()
+
+    def test_light_hint_and_blinking_caret_but_not_a_dark_query(self):
+        draw = ImageDraw.Draw(self.phone.screen)
+        draw.rectangle((220, 182, 610, 243), fill="#aaaaaa")
+        draw.rectangle((213, 180, 217, 250), fill="#07c160")
+        self.reader._model.scan.return_value = ("搜索本地或网络结果", .99)
+        self.assertEqual(self.phone._field_state(self.phone.screen, NAME), "empty")
+        draw.rectangle((152, 181, 158, 230), fill="#222222")
+        self.assertEqual(self.phone._field_state(self.phone.screen, NAME), "unknown")
+        self.reader._model.scan.return_value = ("搜索", .99)
+        self.assertEqual(self.phone._field_state(self.phone.screen, NAME), "unknown")
+
+    def test_uncertain_or_changing_field_never_types(self):
+        for first in [("", True), ("搜索", True), ("搜索其他内容", False)]:
+            with self.subTest(first=first):
+                self.make_phone()
+                self.reader.field = Mock(side_effect=[first] + [("别的文字", False)] * 4)
+                with self.assertRaisesRegex(RuntimeError, "已跳过"):
+                    self.phone._search(NAME)
+                self.phone._enter_full_name.assert_not_called()
+                self.phone.manual_open.assert_called_once_with(NAME)
+                self.assertEqual(self.phone.taps, [(960, 212)])
+
+    def page(self, label="最常使用", extra=False):
+        draw = ImageDraw.Draw(self.phone.screen)
+        draw.rectangle((48, 392, 204, 437), fill="#737373")
+        for y in ([563, 759] if extra else [563]):
+            draw.rectangle((51, y-22, 152, y+80), fill="#282828")
+            draw.rectangle((206, y, 876, y+54), fill="#58b16b")
+            draw.rectangle((905, y, 974, y+60), fill="#131313")
+        # A network suggestion has no avatar gutter.
+        draw.rectangle((141, 933, 851, 987), fill="#58b16b")
+        self.reader._read = Mock(side_effect=lambda a, **kw: (
+            label if a.shape[1] < 500 else COLLAPSED[0]
+        ))
+        self.reader.title = Mock(return_value=NAME + "(12)")
+        self.reader.field = Mock(return_value=(NAME, False))
+
+    def test_missing_native_ocr_slow_field_then_single_input_and_tap(self):
+        self.page()
+        self.reader.field.side_effect = [
+            ("", True), ("搜索本地或网络结果", True), ("搜索", True),
+            (NAME, False), (NAME, False)
+        ]
+        self.phone._search(NAME)
+        self.phone._enter_full_name.assert_called_once_with(NAME)
+        self.assertEqual(self.phone.taps, [(960, 212), (603, 590)])
+        self.assertEqual(self.phone._activity, CHAT)
+
+    def test_merged_avatar_and_name_recovered_no_second_input(self):
+        self.page()
+        self.phone.lines = lambda im: [("头像" + COLLAPSED[0], 50, 317, 981, 400)] if (
+            im.width == SIZE[0]
+        ) else []
+        self.phone._search(NAME)
+        self.phone._enter_full_name.assert_not_called()
+        self.assertEqual(self.phone.taps, [(960, 212), (603, 590)])
+
+    def test_contact_network_or_ambiguous_rows_require_operator(self):
+        for label in ["联系人", "搜索网络结果", "最常使用"]:
+            with self.subTest(label=label):
+                self.make_phone()
+                self.page(label, extra=label == "最常使用")
+                with self.assertRaisesRegex(RuntimeError, "已跳过"):
+                    self.phone._search(NAME)
+                self.assertEqual(self.phone.taps, [(960, 212)])
+
+    def test_changed_query_blocks_tap(self):
+        self.page()
+        self.reader.field.side_effect = [(NAME, False)] * 2 + [("其他", False)] * 4
+        with self.assertRaisesRegex(RuntimeError, "已跳过"):
+            self.phone._search(NAME)
+        self.assertEqual(self.phone.taps, [(960, 212)])
+
+    def test_lost_keyboard_acknowledgement_does_not_repeat_input(self):
+        phone = self.phone
+        phone.activity = SEARCH
+        phone._shell = Mock(side_effect=["example/.Keyboard", "", "", "", "result=0"])
+        self.reader.field = Mock(side_effect=[("搜索", True), (NAME, False)])
+        with patch("phone.subprocess.run", return_value=Mock(returncode=0)) as restore:
+            Phone._enter_full_name(phone, NAME)
+        broadcasts = [c for c in phone._shell.call_args_list if c.args[:2] == ("am", "broadcast")]
+        self.assertEqual(len(broadcasts), 1)
+        self.assertEqual(restore.call_args_list[0].args[0][-2:], ["set", "example/.Keyboard"])
+
+    def test_wait_for_composer_to_settle(self):
+        phone = self.phone
+        self.reader.title = Mock(return_value=NAME)
+        phone.activity = CHAT
+        moving = phone.screen.copy()
+        ImageDraw.Draw(moving).rectangle(TOOLS, fill="#404040")
+        phone._capture = Mock(side_effect=[moving, phone.screen, phone.screen, phone.screen])
+        self.assertIs(phone._finish_open(NAME), phone.screen)
+        self.assertEqual(phone._capture.call_count, 3)
+        self.assertIs(phone.frame(), phone.screen)
+
+    def test_title_does_not_include_icon_or_message_fragment(self):
+        im = Image.new("RGB", (850, 136), "#ededed")
+        draw = ImageDraw.Draw(im)
+        draw.rectangle((344, 5, 500, 73), fill="black")
+        draw.rectangle((780, 15, 830, 55), fill="black")
+        draw.rectangle((35, 120, 600, 135), fill="black")
+        self.reader._model.scan.return_value = ("微信(1)", .98)
+        self.assertEqual(self.reader.title(im), "微信(1)")
+        pixels = self.reader._model.scan.call_args.args[0]
+        self.assertEqual(pixels.shape[:2], (69, 510))
 
 
 class NoImeNavigationTests(unittest.TestCase):

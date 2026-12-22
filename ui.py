@@ -356,6 +356,10 @@ class Worker(QThread):
                 if self.job is None:
                     self.event.emit("device", "", phone.connect())
                 else:
+                    if sys.platform == "win32" and not self.job.current_only:
+                        from search_ocr import SearchOCR
+
+                        phone.search_ocr = SearchOCR()
                     phone.confirm_chat = self.confirm_chat
                     phone.manual_open = lambda name: self.confirm_chat(name, "open_chat")
                     phone.batch_targets = self.job.groups
