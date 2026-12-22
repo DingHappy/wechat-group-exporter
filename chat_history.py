@@ -5,7 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QIcon, QImageReader, QPixmap
 from PySide6.QtWidgets import QLineEdit, QSizePolicy, QVBoxLayout, QWidget
 
 from work_orders import intake
@@ -137,6 +137,39 @@ class TranscriptPage(QWidget):
     def open_folder(self):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.path.parent)))
 
+    def photo_path(self, name):
+        # Only exporter-generated names from read_transcript. Ignore workbook URLs.
+        album = self.path.parent / "图片" / "聊天图片"
+        path = album / name
+        if (path.parent == album and path.is_file()
+                and not any(p.is_symlink() for p in (album.parent, album, path))):
+            return path
+        return None
+
+    def open_photo(self, name):
+        path = self.photo_path(name)
+        if path:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+    def photo_button(self, name):
+        control = button("打开聊天图片", lambda: self.open_photo(name), "ref")
+        path = self.photo_path(name)
+        if not path:
+            control.setText("聊天图片已移走")
+            control.setEnabled(False)
+            return control
+        reader = QImageReader(str(path))
+        reader.setAutoTransform(True)
+        size = reader.size()
+        if size.isValid() and 0 < size.width() * size.height() <= 40_000_000:
+            size.scale(154, 120, Qt.KeepAspectRatio)
+            reader.setScaledSize(size)
+            pixmap = QPixmap.fromImage(reader.read())
+            if not pixmap.isNull():
+                control.setIcon(QIcon(pixmap))
+                control.setIconSize(pixmap.size())
+        return control
+
     def filter_messages(self, query):
         query = query.strip().casefold()
         self.matches = [m for m in self.messages if not query or any(
@@ -152,6 +185,8 @@ class TranscriptPage(QWidget):
         for msg in self.matches[first:end]:
             action = self.preview_order if intake.menu_entry(msg["text"]) else None
             view, _ = message_view(msg, [], None, menu_action=action)
+            if msg.get("photo"):
+                view.layout().addWidget(self.photo_button(msg["photo"]), 0, Qt.AlignLeft)
             self.chat.box.addWidget(view)
         if not self.matches:
             hint = ("没有匹配的消息。" if self.messages else

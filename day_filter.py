@@ -21,7 +21,7 @@ _OLDER = re.compile(
 def divider_kind(text):
     """Match the whole label. '昨天 17:35' must never match a bare clock."""
     value = "".join(unicodedata.normalize("NFKC", text).split())
-    if re.fullmatch(_CLOCK, value):
+    if re.fullmatch(rf"(?:凌晨|早上|上午|中午|下午|晚上)?{_CLOCK}", value):
         return "current"
     if _OLDER.fullmatch(value):
         return "older"
@@ -48,7 +48,8 @@ def dividers(image, reader):
         if score < 0.80 or kind is None:
             continue
         # A dropped date prefix cannot make a wide label look like a time alone.
-        if kind == "current" and right - left > 4.6 * height:
+        limit = 6.8 if text.strip().startswith(("凌晨", "早上", "上午", "中午", "下午", "晚上")) else 4.6
+        if kind == "current" and right - left > limit * height:
             continue
         yield top, bottom, kind
 

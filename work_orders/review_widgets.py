@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from work_orders.meal_requests import progress_kind
 from work_orders.review_store import CONFIRMED, FIELDS
 
 THEME = """
@@ -45,6 +46,7 @@ QLabel#face { font-weight: 600; font-size: 13px; border-radius: 15px; }
 QLabel#bubble { background: #F1F4F5; border-radius: 9px; padding: 9px 11px;
   color: #253C40; font-size: 14px; }
 QLabel#bubble[active="true"] { background: #DBF4EA; color: #105243; }
+QFrame#updates { background: #F1F8F6; border-radius: 8px; }
 QFrame#order { background: white; border: 1px solid #D9E3E3; border-radius: 11px; }
 QFrame#order[active="true"] { border-color: #3AAB92; background: #FBFEFD; }
 QPushButton#action, QPushButton#confirm, QPushButton#revert { border-radius: 7px;
@@ -270,7 +272,7 @@ def message_view(msg, links, jump, *, menu_action=None):
         meta.addWidget(label("请核对", "pending"))
     if menu_action is not None:
         meal = button("备餐工单…", partial(menu_action, msg), "ref")
-        meal.setToolTip("只用这条菜单生成一张本地待核实工单")
+        meal.setToolTip("以这条菜单为原单，带上相邻的加饭、少盐、回复和相关餐食照片")
         meta.addWidget(meal)
     if links:
         number, is_source = links[0]
@@ -309,11 +311,36 @@ class OrderCard(QFrame):
         self.requester = label(order["requester_name"] or "待核实", "body", True)
         self.requester.setAccessibleName("需求提出人")
         person.addWidget(self.requester, 1)
-        for key, word in (("work_description", "内容"), ("follow_up", "跟进")):
+        menu = order["category"] == "备餐安排"
+        for key, word in (("work_description", "原始菜单" if menu else "内容"),
+                          ("follow_up", "跟进事项" if menu else "跟进")):
             if order[key]:
                 item = row(box, 10)
                 item.addWidget(label(word, "meta"), 0, Qt.AlignTop)
                 item.addWidget(label(order[key], "body", True), 1)
+        replies = panel.review.progress(n)
+        if replies:
+            updates, timeline = frame("updates", (12, 10, 12, 12), 5)
+            timeline.addWidget(label("后续进展", "type"))
+            for idx, msg in enumerate(replies):
+                if idx:
+                    divider(timeline)
+                mid = msg["id"]
+                meta = row(timeline)
+                if menu and (kind := progress_kind(msg["text"])):
+                    meta.addWidget(label(kind, "count"))
+                author = msg["sender"] or "发言人待核实"
+                meta.addWidget(label(author, "name", True), 1)
+                if msg["time"]:
+                    meta.addWidget(label(msg["time"], "meta"))
+                jump = button(f"消息 {mid:02d}", partial(
+                    panel.locate_message, n, mid, progress=True), "ref", "back")
+                jump.setAccessibleName(f"工单 {n} 后续进展 定位消息 {mid:02d}")
+                jump.setToolTip("在左侧查看这条回复")
+                meta.addWidget(jump)
+                timeline.addWidget(label(msg["text"], "body", True))
+            box.addWidget(updates)
+        panel.order_photos(box, order)
         divider(box)
         foot = row(box, 6)
         self.locate = button("定位原话", partial(panel.locate, n), "locate", "back")

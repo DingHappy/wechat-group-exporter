@@ -1,5 +1,5 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.groupchat.exportime" android:versionCode="1" android:versionName="1.0">
-  <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="36"/>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.groupchat.exportime" android:versionCode="2" android:versionName="1.1">
+  <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36"/>
   <application android:label="群聊导出输入助手" android:allowBackup="false">
     <service android:name=".ExportIme" android:exported="true" android:permission="android.permission.BIND_INPUT_METHOD">
       <intent-filter><action android:name="android.view.InputMethod"/></intent-filter>

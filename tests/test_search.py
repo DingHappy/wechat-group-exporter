@@ -2,10 +2,14 @@
 
 import threading
 import unittest
+from unittest.mock import Mock
 
 from PIL import Image, ImageDraw
 
-from phone import CHAT, MAIN, RESULTS_BOX, SEARCH, SIZE, TITLE, TOOLS, Phone, _results
+from phone import (
+    CHAT, MAIN, RESULTS_BOX, SEARCH, SIZE, TITLE, TOOLS, Phone, _recent_row, _results,
+    _search_code, _search_results,
+)
 
 PREFIX = "模拟项目-设备维护-"
 NAME = PREFIX + "A4035"
@@ -138,6 +142,26 @@ class NavigationTests(unittest.TestCase):
         self.assertIs(phone._search(NAME), phone.screen)
         self.assertEqual(phone.taps, [(960, 212), (587, 576 + RESULTS_BOX[1])])
         self.assertEqual(phone._activity, CHAT)
+
+    def test_frequent_collapsed_row_requires_visible_full_query_and_count(self):
+        heading = ("最常使用", 43, 150, 210, 205)
+        for query, row, accepted in (
+            (NAME, COLLAPSED, True),
+            (NAME[:-1], COLLAPSED, False),
+            (NAME, (PREFIX + "…", *COLLAPSED[1:]), False),
+        ):
+            with self.subTest(query=query, row=row):
+                phone = SimulatedPhone([heading, row])
+                phone.activity = SEARCH
+                phone.lines = lambda image: (
+                    [(query, 50, 20, 810, 90)] if image.height == 212 else phone.read_lines(image)
+                )
+                if accepted:
+                    self.assertEqual(phone._find_result(NAME), (587, 576 + RESULTS_BOX[1]))
+                else:
+                    with self.assertRaises(RuntimeError):
+                        phone._find_result(NAME)
+                self.assertFalse(phone.taps)
 
     def test_wider_title_crop_can_recover_missing_text(self):
         phone = SimulatedPhone([SECTION, COLLAPSED])
@@ -274,6 +298,106 @@ class NavigationTests(unittest.TestCase):
             self.assertFalse(phone._activity)
 
 
+class NoImeNavigationTests(unittest.TestCase):
+    def setUp(self):
+        self.phone = SimulatedPhone([SECTION, (NAME + "(12)", 210, 515, 965, 588)])
+        self.phone.batch_targets = (NAME,)
+        self.phone._has_export_ime = lambda: False
+        self.phone._enter_full_name = Mock(side_effect=AssertionError("unexpected keyboard switch"))
+        self.phone.manual_open = Mock(return_value=False)
+        self.inbox = Image.new("RGB", SIZE, "white")
+        self.row = (PREFIX + "A4…", 215, 746, 905, 821)
+        self.time = ("上午10:02", 933, 748, 1120, 810)
+        draw = ImageDraw.Draw(self.inbox)
+        for top in (746, 998):
+            draw.rectangle((44, top, 102, top + 125), fill="#324d65")
+            draw.rectangle((215, top, 905, top + 52), fill="#161616")
+        self.phone.lines = lambda image: (
+            [self.row, self.time] if image.size == SIZE and self.phone.activity == MAIN
+            else self.phone.read_lines(image)
+        )
+
+    def test_timestamp_removed_and_single_candidate_opened_without_ime(self):
+        self.phone._capture = lambda activity: self.inbox if activity == MAIN else self.phone.screen
+
+        def tap(*args):
+            self.assertEqual(args, (MAIN, "tap", "560", "783"))
+            self.phone.activity = CHAT
+
+        self.phone._input = tap
+        image = self.phone._open_from_inbox(NAME, self.inbox)
+        self.assertIs(image, self.phone.screen)
+        self.phone._enter_full_name.assert_not_called()
+        self.phone.manual_open.assert_not_called()
+
+    def test_no_tap_for_duplicate_row_similar_target_or_gray_preview(self):
+        second = (self.row[0], 215, 998, 905, 1072)
+        self.assertIsNone(_recent_row(self.inbox, [self.row, second], NAME))
+        self.assertIsNone(_recent_row(self.inbox, [self.row], NAME, [NAME, PREFIX + "A4036"]))
+        ImageDraw.Draw(self.inbox).rectangle(self.row[1:], fill="#aaa")
+        self.assertIsNone(_recent_row(self.inbox, [self.row], NAME))
+
+    def test_unstable_list_requires_operator(self):
+        with self.assertRaisesRegex(RuntimeError, "已跳过"):
+            self.phone._open_from_inbox(NAME, self.inbox)
+        self.phone.manual_open.assert_called_once_with(NAME)
+        self.assertFalse(self.phone.taps)
+
+    def test_only_safe_unique_suffix(self):
+        self.assertEqual(_search_code(NAME), "A4035")
+        self.assertEqual(_search_code("模拟小组X319"), "X319")
+        self.assertEqual(_search_code("模拟小组87543"), "87543")
+        for name in ("模拟小组", "群-ABCD", "群-123", "群-a4b5;退出", "群-1234&", "群-1234/"):
+            self.assertEqual(_search_code(name), "")
+        self.assertEqual(_search_code(NAME, (NAME, "第二组a4035")), "")
+
+    def test_leading_ellipsis_only_with_matching_code_and_context(self):
+        for dots in ("：", ".", "…"):
+            row = (dots + NAME[1:] + "(12)", 198, 570, 980, 633)
+            self.assertTrue(_search_results([SECTION, row], NAME, code="A4035")[0])
+            self.assertFalse(_results([SECTION, row], NAME))
+            self.assertFalse(_search_results([SECTION, row], NAME, code="A4036")[0])
+        for text in ("…A4035(12)", "…错误项目名称A4035(12)", PREFIX + "…(12)"):
+            row = (text, 198, 570, 980, 633)
+            self.assertFalse(_search_results([SECTION, row], NAME, code="A4035")[0])
+
+    def test_code_search_enters_no_chinese_and_does_not_submit(self):
+        inputs = []
+
+        def receive(activity, action, *values):
+            inputs.append((activity, action, *values))
+            if action == "tap":
+                self.phone.activity = SEARCH if activity == MAIN else CHAT
+
+        self.phone._input = receive
+        self.phone.lines = self.phone.read_lines
+        self.phone._open_from_inbox(NAME, self.inbox)
+        self.assertEqual(inputs, [(MAIN, "tap", "960", "212"), (SEARCH, "text", "A4035"),
+                                  (SEARCH, "tap", "587", "791")])
+        self.phone._enter_full_name.assert_not_called()
+
+    def test_wrong_chat_is_never_attached_by_suffix_alone(self):
+        self.phone.heading = [("另一个群-A4035(8)", 20, 18, 621, 81)]
+        self.phone.activity = CHAT
+        with self.assertRaisesRegex(RuntimeError, "已跳过"):
+            self.phone._finish_open(NAME, guided=True)
+        self.assertFalse(self.phone._activity)
+
+    def test_manual_path_after_no_eligible_code(self):
+        name = "模拟项目群"
+
+        def open_chat(target):
+            self.assertEqual(target, name)
+            self.phone.heading = [(target + "(3)", 5, 13, 405, 80)]
+            self.phone.activity = CHAT
+            return True
+
+        self.phone.manual_open = open_chat
+        self.assertIs(self.phone._open_from_inbox(name, self.inbox), self.phone.screen)
+        self.assertEqual(self.phone._target, name)
+        self.assertFalse(self.phone.taps)
+
+
 class ConfirmationTests(unittest.TestCase):
     def test_desktop_confirmation_is_per_group_and_defaults_to_skip(self):
         import os
@@ -304,6 +428,14 @@ class ConfirmationTests(unittest.TestCase):
                     self.assertEqual(worker.confirm_chat(NAME), proceed)
                     app.processEvents()
                 self.assertEqual(choices, [("跳过此群", True)] * 2)
+                def answer_manual():
+                    box = window.findChildren(QMessageBox)[-1]
+                    choices.append((box.defaultButton().text(), NAME in box.text()))
+                    next(b for b in box.buttons() if "已打开" in b.text()).click()
+
+                QTimer.singleShot(0, answer_manual)
+                self.assertTrue(worker.confirm_chat(NAME, "open_chat"))
+                self.assertEqual(choices[-1], ("跳过此群", True))
                 worker.stop.set()
                 self.assertFalse(worker.confirm_chat(NAME))
             finally:

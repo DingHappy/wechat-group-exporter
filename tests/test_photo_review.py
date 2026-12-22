@@ -1,0 +1,238 @@
+"""Synthetic photos and readings only. No external requests or private exports."""
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+from openpyxl import Workbook
+from PIL import Image
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton
+
+from work_orders import intake, photo_review
+from work_orders.panel import OrderDialog
+from work_orders.review_store import CONFIRMED, PENDING, Review, history
+from work_orders.vitals import from_message, reading, validate_reading
+
+
+class MeasurementTests(unittest.TestCase):
+    def test_measurements_are_independent(self):
+        self.assertEqual(from_message("血压 123/72，体温 36.5℃，脉搏 83"), [reading(123, 72, 36.5, 83)])
+        self.assertEqual(from_message("高压130，低压80；复测血压125/77"),
+                         [reading(130, 80), reading(125, 77)])
+        self.assertEqual(from_message("体温：37.1度。耳温36.9"),
+                         [reading(temperature=37.1), reading(temperature=36.9)])
+        for unrelated in ("2026/12/22", "低压 77", "血压 98", "室温36.5度", "体温 98.6°F",
+                          "例如：今天", "体温36.57", "目标血压120/80", "他体温36.5吗？"):
+            self.assertEqual(from_message(unrelated), [])
+
+    def test_heart_rate_labels_and_repeated_measurements(self):
+        for text in ("心率 75次/分", "脉搏：７５", "心跳75", "脉率为75次", "HR 75 bpm", "PUL /min 75"):
+            self.assertEqual(from_message(text), [reading(heart_rate=75)], text)
+        self.assertEqual(from_message("心率75，血压120/80，复测血压121/81，心率73"),
+                         [reading(120, 80, heart_rate=75), reading(121, 81, heart_rate=73)])
+        self.assertEqual(from_message("上午血压120/80，下午脉搏75"),
+                         [reading(120, 80), reading(heart_rate=75)])
+        for text in ("目标心率75", "75次", "脉搏70-80", "心率75.3", "HR 08:15", "脉搏75吗",
+                     "心率000", "心率120/80", "心率百分比75%", "心率1234", "心率：80～98"):
+            self.assertEqual(from_message(text), [], text)
+        validate_reading(reading(heart_rate=75))
+        for rate in (False, 0, 1.1, -7, 1200, "75"):
+            with self.assertRaises(ValueError):
+                validate_reading(reading(heart_rate=rate))
+
+    def test_invalid_measurements(self):
+        for fields in (reading(), reading(88), reading(None, 70), reading(60, 98),
+                       reading(True, False), reading(temperature=37.92),
+                       reading(temperature=float("nan")), dict(reading(120, 80), lead_id=-4),
+                       dict(reading(120, 80), measured_at="12:50")):
+            with self.assertRaises(ValueError):
+                validate_reading(fields)
+
+    def test_device_requires_agreement_on_pressure_and_pulse(self):
+        def display(low, pulse=87):
+            return [("mmHg", 5, 10, 45, 30), ("12/22", 90, 10, 165, 30),
+                    ("122", 20, 60, 92, 120), (str(low), 140, 65, 200, 125),
+                    (str(pulse), 290, 75, 348, 132)]
+        scan = photo_review._screen_reading
+        self.assertEqual(scan([display(67), display(87), display(67)], "", {}),
+                         ("血压计", reading(122, 67, heart_rate=87)))
+        for frames in ([display(67), display(67, 89)],
+                       [display(67), display(67, 89), display(68)],
+                       [display(67)[:-1]]*3):
+            self.assertEqual(scan(frames, "", {}), ("血压计", reading(122, 67)))
+        self.assertEqual(scan([[("心率 78 bpm", 0, 0, 80, 20)]]*3, "", {}),
+                         ("心率计", reading(heart_rate=78)))
+        self.assertEqual(scan([[("69", 0, 0, 80, 20)]]*3, "测量", {}), ("待核对", None))
+        self.assertEqual(scan([display(67), display(87)], "", {}), ("血压计", None))
+        self.assertEqual(scan([display(67)[1:]]*3, "", {}), ("待核对", None))
+        self.assertEqual(scan([[("体温 36.7°C", 0, 0, 180, 50)]]*3, "", {}),
+                         ("体温计", reading(temperature=36.7)))
+        self.assertIsNone(scan([[("室温 36.7°C", 0, 0, 180, 50)]]*3, "", {})[1])
+
+
+class EvidenceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.folder = self.root / "fixture"
+        album = self.folder / "图片" / "聊天图片"
+        album.mkdir(parents=True)
+        self.meal = album / "微信图片-0001.jpg"
+        Image.new("RGB", (90, 70), "green").save(self.meal)
+        self.device = album / "微信图片-0002.jpg"
+        Image.new("RGB", (90, 70), "blue").save(self.device)
+        self.excel = self.folder / "聊天记录.xlsx"
+        book = Workbook()
+        sheet = book.active
+        sheet["A1"] = "测试群 · 聊天记录"
+        sheet["E3"] = "消息内容"
+        sheet["H3"] = "聊天图片"
+        for i, (text, photo) in enumerate([
+            ("2月1日\n香菇炒青菜\n主食：粥\n辅食：玉米", None), ("好的", None),
+            ("查看图片", self.meal.name), ("查看图片", self.device.name),
+            ("体温36.6℃", None),
+        ], 1):
+            sheet.append([i, "08:00", "测试昵称", "图文或其他" if photo else "文字", text, "", "", photo])
+        book.save(self.excel)
+        book.close()
+        self.api = self.enterContext(patch("work_orders.intake._request", side_effect=AssertionError))
+        self.scan = self.enterContext(patch("work_orders.photo_review.recognize",
+                                            side_effect=[("餐食", None), ("血压计", reading(123, 69))]))
+
+    def analyze(self):
+        group, rows = intake.load_chat(self.excel, include_photos=True)
+        return photo_review.analyze(intake.local_preview(group, rows), self.folder)
+
+    def test_photo_copy_and_independent_lifecycle(self):
+        data = self.analyze()
+        self.assertEqual([v["source_id"] for v in data["vital_signs"]], [4, 5])
+        self.assertEqual(data["orders"][0]["photo_ids"], [3])
+        self.assertNotIn("微信图片", str(intake._model_input(data["messages"])))
+        saved = Review.create(self.root, data, photo_source=self.folder)
+        self.assertEqual(saved.picture(3).read_bytes(), self.meal.read_bytes())
+        self.meal.unlink()
+        saved.confirm(1)
+        saved.attach(1, [])
+        self.assertEqual(saved.order(1)["preview_status"], PENDING)
+        saved.confirm_vital(0)
+        saved.delete(1)
+        item = Review.load(saved.file)
+        self.assertTrue(item.picture(3).is_file())
+        self.assertEqual(item.data["vital_signs"][0]["preview_status"], CONFIRMED)
+        item.save_vital(0, 4, reading(125, 71))
+        self.assertEqual(item.data["vital_signs"][0]["preview_status"], PENDING)
+        item.delete_vital(1)
+        self.assertEqual(len(Review.load(item.file).data["vital_signs"]), 1)
+        self.assertEqual(history(self.root, with_vitals=True)[0][0][-2:], (1, 1))
+        self.api.assert_not_called()
+
+    def test_edit_legacy_measurement_with_pulse_and_reopen(self):
+        data = self.analyze()
+        for v in data["vital_signs"]:
+            v.pop("heart_rate_bpm")
+        saved = Review.create(self.root, data, photo_source=self.folder)
+        saved.confirm_vital(0)
+        panel = OrderDialog(None, self.root)
+        self.addCleanup(panel.deleteLater)
+        panel.show()
+        panel.vitals_tab.click()
+        self.assertIsNone(panel.review.data["vital_signs"][0]["heart_rate_bpm"])
+
+        def enter_pulse():
+            modal = QApplication.activeModalWidget()
+            field = next(w for w in modal.findChildren(QLineEdit) if "心率" in w.accessibleName())
+            field.setText("78")
+            next(b for b in modal.findChildren(QPushButton) if b.text() == "保存到本机").click()
+
+        QTimer.singleShot(0, enter_pulse)
+        next(b for b in panel.vital_list.findChildren(QPushButton) if b.text() == "编辑").click()
+        self.assertTrue(any("78 次/分" in w.text() for w in panel.vital_list.findChildren(QLabel)))
+        loaded = Review.load(saved.file)
+        v = loaded.data["vital_signs"][0]
+        self.assertEqual(v["preview_status"], PENDING)
+        self.assertEqual(v["heart_rate_bpm"], 78)
+        self.assertEqual(v["source_id"], 4)
+        self.assertEqual(v["systolic_mmhg"], 123)
+        self.assertIsNone(v["temperature_c"])
+        loaded.save_vital(None, 5, reading(heart_rate=72))
+        self.assertEqual(Review.load(saved.file).data["vital_signs"][-1]["heart_rate_bpm"], 72)
+        panel.close()
+
+    def test_reject_changed_or_unsafe_photo(self):
+        data = self.analyze()
+        self.meal.write_bytes(self.device.read_bytes())
+        with self.assertRaises(OSError):
+            Review.create(self.root, data, photo_source=self.folder)
+        self.assertFalse(list(self.root.glob("工单预览_*")))
+        self.assertIsNone(photo_review.photo_path(self.folder, "../" + self.meal.name))
+        if os.name == "posix":
+            self.meal.unlink()
+            self.meal.symlink_to(self.device)
+            self.assertIsNone(photo_review.photo_path(self.folder, self.meal.name))
+
+    def test_missing_photo_skipped_and_no_cross_sender_link(self):
+        self.device.unlink()
+        group, rows = intake.load_chat(self.excel, include_photos=True)
+        rows[2]["sender"] = "另一位"
+        result = photo_review.analyze(intake.local_preview(group, rows), self.folder)
+        self.assertEqual(result["orders"][0]["photo_ids"], [])
+        self.assertEqual(result["messages"][3]["photo_kind"], "无法读取")
+        self.assertEqual(len(result["vital_signs"]), 1)
+
+    def test_ui_reopen_and_confirm(self):
+        dialog = OrderDialog(None, self.root, self.folder)
+        dialog.show()
+        self.addCleanup(dialog.deleteLater)
+        dialog.local.click()
+        timeout = time.monotonic() + 6
+        while dialog.worker and time.monotonic() < timeout:
+            self.app.processEvents()
+            time.sleep(.01)
+        self.assertTrue(dialog.review, dialog.info.text())
+        self.assertEqual(dialog.review.order(1)["photo_ids"], [3])
+        self.assertIn("体温、血压与心率", dialog.vitals_tab.text())
+        dialog.vitals_tab.click()
+        self.assertTrue(dialog.vital_list.isVisible())
+        confirm = next(b for b in dialog.vital_list.findChildren(QPushButton) if b.text() == "确认")
+        confirm.click()
+        loaded = Review.load(dialog.review.file)
+        self.assertEqual(loaded.data["vital_signs"][0]["preview_status"], CONFIRMED)
+        self.assertEqual(loaded.data["vital_signs"][1]["temperature_c"], 36.6)
+        self.assertIsNone(loaded.data["vital_signs"][0]["measured_at"])
+        self.assertIsNone(loaded.data["vital_signs"][0]["lead_id"])
+        self.api.assert_not_called()
+        dialog.close()
+
+    def test_menu_shortcut_preserves_changes_without_unrelated_messages(self):
+        _, source = intake.load_chat(self.excel, include_photos=True)
+        rows = [source[0], dict(source[1], text="明天多带一碗米饭"), source[2], source[3],
+                dict(source[1], text="明天少放一点盐"), source[1], source[4]]
+        rows = [dict(m, id=i) for i, m in enumerate(rows, 1)]
+        with patch.object(intake, "load_chat", return_value=("测试群", rows)):
+            selected = photo_review.menu_context(self.excel, rows[0], [rows[0]])
+        values = intake.local_preview("测试群", selected)
+        data = photo_review.only_menu(photo_review.analyze(values, self.folder))
+        order, = data["orders"]
+        self.assertEqual(order["context_ids"], [2, 4, 5])
+        self.assertEqual(order["photo_ids"], [3])
+        self.assertFalse(data["vital_signs"])
+        self.assertEqual(len(data["messages"]), 5)
+        saved = Review.create(self.root, data, photo_source=self.folder)
+        self.assertEqual([m["text"] for m in saved.progress(1)],
+                         ["明天多带一碗米饭", "明天少放一点盐", "好的"])
+
+    def test_menu_shortcut_does_not_include_device_picture(self):
+        _, original = intake.read_transcript(self.excel)
+        rows = photo_review.menu_context(self.excel, original[0], intake.normalize([original[0]]))
+        values = intake.local_preview("测试群", rows)
+        data = photo_review.only_menu(photo_review.analyze(values, self.folder))
+        self.assertEqual(data["orders"][0]["photo_ids"], [2])
+        self.assertEqual(len(data["messages"]), 2)
+        self.assertFalse(data["vital_signs"])

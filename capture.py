@@ -20,6 +20,10 @@ HISTORY_DURATION_MS = 765
 HISTORY_SETTLE_SECONDS = 1.30
 
 
+class AlignmentError(RuntimeError):
+    """The current screen could not be joined to the last verified frame."""
+
+
 def pixels(image):
     return np.asarray(image)[CHAT_TOP:CHAT_BOTTOM, :CHAT_WIDTH]
 
@@ -33,30 +37,64 @@ def signatures(array):
     return positions
 
 
-def _rescaled_offset(first, second):
+def _rescaled_offset(first, second, stationary=None):
     """Match overlapping rows after resampling has changed individual pixels."""
+    height = len(first)
+
     def profile(page):
         stripe = page[:, 165:965:2, 0].astype(np.float32) - 237
         # Horizontal pooling preserves the vertical displacement in reference pixels.
-        rows = stripe.reshape(HEIGHT, 25, -1).mean(axis=2)
+        rows = stripe.reshape(height, 25, -1).mean(axis=2)
         energy = np.r_[0, np.square(rows).sum(axis=1).cumsum(dtype=np.float64)]
         return rows, energy
 
     a, aa = profile(first)
     b, bb = profile(second)
-    shifts = np.arange(1 - HEIGHT, HEIGHT)
+    shifts = np.arange(1 - height, height)
     dots = sum(np.correlate(x, y, mode="full") for x, y in zip(a.T, b.T))
     start_a = np.maximum(0, shifts)
     start_b = start_a - shifts
-    energy_a = aa[HEIGHT - start_b] - aa[start_a]
-    energy_b = bb[HEIGHT - start_a] - bb[start_b]
+    energy_a = aa[height - start_b] - aa[start_a]
+    energy_b = bb[height - start_a] - bb[start_b]
     score = 2 * dots / np.maximum(1, energy_a + energy_b)
-    score[(HEIGHT - abs(shifts) < 235) | (np.minimum(energy_a, energy_b) < 2e5)] = 0
+    score[(height - abs(shifts) < 235) | (np.minimum(energy_a, energy_b) < 2e5)] = 0
     best = score.argmax()
     # Reject weak matches and repeated runs with another plausible alignment.
     alternative = score[abs(shifts - shifts[best]) > 3].max()
-    if score[best] >= 0.98 and score[best] - alternative > 0.012:
-        return int(shifts[best])
+    shift = int(shifts[best])
+    if score[best] - alternative <= 0.012:
+        return None
+    if score[best] >= 0.98:
+        return shift
+    if stationary is None or score[best] < 0.70:
+        return None
+
+    # A moving sticker can spoil an otherwise unique match. Verify the same
+    # displacement using only rows that were stable between stationary frames.
+    if shift == 0 and _motion_mask(first, second) is not None:
+        # At the top, one sticker can pause while another keeps moving.
+        # Require identical textured rows across three captures and both
+        # ends of the viewport. A transient overscroll cannot satisfy this.
+        stripe = first[:, 165:965:3]
+        stable = np.ptp(stripe[:, :, 0], axis=1) > 20
+        for other in (second, stationary):
+            stable &= np.all(stripe == other[:, 165:965:3], axis=(1, 2))
+        if stable[:height//3].sum() >= 40 and stable[-(height//3):].sum() >= 40:
+            return 0
+    moving = _motion_mask(first, stationary)
+    if moving is None:
+        return None
+    i, j = max(0, shift), max(0, -shift)
+    length = height - abs(shift)
+    stable = ~moving[i:i+length, 165:965].any(axis=1)
+    if stable.sum() < max(160, length * .45):
+        return None
+    left, right = a[i:i+length][stable], b[j:j+length][stable]
+    if np.count_nonzero(np.ptp(left, axis=1) > 20) < 60:
+        return None
+    energy = np.square(left).sum() + np.square(right).sum()
+    if energy >= 4e5 and 2 * (left * right).sum() >= .98 * energy:
+        return shift
     return None
 
 
@@ -65,7 +103,8 @@ def _motion_mask(first, second):
     tile = 24
     # Measure only meaningful changes and cover the edges of moving stickers.
     changed = np.max(np.abs(first.astype(np.int16) - second), axis=2) > 8
-    padded = np.pad(changed, ((0, -HEIGHT % tile), (0, -CHAT_WIDTH % tile)))
+    height, width = changed.shape
+    padded = np.pad(changed, ((0, -height % tile), (0, -width % tile)))
     cells = padded.reshape(padded.shape[0] // tile, tile, -1, tile).sum(axis=(1, 3)) > 6
     if not cells.any():
         return None
@@ -77,7 +116,7 @@ def _motion_mask(first, second):
     if expanded.mean() > 0.30:
         # The whole list may still be moving. Don't hide a change of page.
         return None
-    return expanded.repeat(tile, axis=0).repeat(tile, axis=1)[:HEIGHT, :CHAT_WIDTH]
+    return expanded.repeat(tile, axis=0).repeat(tile, axis=1)[:height, :width]
 
 
 def offset(older, newer, *, stationary=None):
@@ -88,7 +127,12 @@ def offset(older, newer, *, stationary=None):
     """
     first, second = pixels(older), pixels(newer)
     if older.info.get("rescaled") or newer.info.get("rescaled"):
-        return _rescaled_offset(first, second)
+        # The blanked-out composer and navigation bar stay in place on
+        # short displays. Only correlate rows that actually scroll.
+        height = min(frame.info.get("composer_top", CHAT_BOTTOM)
+                     for frame in (older, newer)) - CHAT_TOP
+        sample = pixels(stationary)[:height] if stationary is not None else None
+        return _rescaled_offset(first[:height], second[:height], sample)
     moving = None
     if stationary is not None:
         moving = _motion_mask(first, pixels(stationary))
@@ -203,13 +247,20 @@ def _realign(phone, stop, current, sample, tell):
     return sample, None
 
 
-def collect(phone, name, limit, folder, pages, stop, tell, *, day_filter=None):
+def collect(phone, name, limit, folder, pages, stop, tell, *, day_filter=None, photos=None):
+    def record(image, shift):
+        add_page(image, shift, folder, pages)
+        tell(f"已采集 {len(pages)} 屏")
+        ended = day_filter and day_filter.observe(image, shift)
+        if photos is not None:
+            visible = day_filter.crop(image, day_filter.distance) if day_filter else image
+            photos.visit(visible, shift)
+        return ended
+
     tell("正在核对群名")
     start = phone.open_group(name)
     current = latest(phone, start, stop, tell)
-    add_page(current, 0, folder, pages)
-    tell("已采集 1 屏")
-    if day_filter and day_filter.observe(current, 0):
+    if record(current, 0):
         return "已翻到更早日期。"
 
     still_count = 0
@@ -220,6 +271,10 @@ def collect(phone, name, limit, folder, pages, stop, tell, *, day_filter=None):
             delay=HISTORY_SETTLE_SECONDS,
         )
         shift = offset(picture, current)
+        if shift and abs(shift) < 40 and picture.info.get("rescaled"):
+            # Near the limit a spring-back may briefly look like a new page.
+            picture = phone.frame()
+            shift = offset(picture, current)
         if shift is None or shift < 0:
             tell(f"第 {len(pages)} 屏后正在重新对齐")
             picture, shift = _realign(phone, stop, current, picture, tell)
@@ -238,7 +293,7 @@ def collect(phone, name, limit, folder, pages, stop, tell, *, day_filter=None):
                 )
                 shift = offset(picture, current)
             if shift is None or shift < 0:
-                raise RuntimeError("相邻画面无法可靠对齐，已保留连续部分。请保持画面稳定后重试。")
+                raise AlignmentError("相邻画面无法可靠对齐，已保留连续部分。请保持画面稳定后重试。")
             step = 415
         if shift == 0:
             still_count += 1
@@ -246,10 +301,8 @@ def collect(phone, name, limit, folder, pages, stop, tell, *, day_filter=None):
                 return "连续三次向前翻页后画面保持原位，已保存本次可见记录。"
             continue
         still_count = 0
-        add_page(picture, shift, folder, pages)
         current = picture
-        tell(f"已采集 {len(pages)} 屏")
-        if day_filter and day_filter.observe(picture, shift):
+        if record(picture, shift):
             return "已翻到更早日期。"
         step = min(HISTORY_STEP, step + 35)
     return f"已按设定采集最近 {len(pages)} 屏。"

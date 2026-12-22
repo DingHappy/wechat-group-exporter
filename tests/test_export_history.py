@@ -8,8 +8,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from openpyxl import Workbook
-from PySide6.QtWidgets import QApplication
+from openpyxl import Workbook, load_workbook
+from PIL import Image
+from PySide6.QtWidgets import QApplication, QPushButton
 
 from chat_history import exports
 from ui import Window
@@ -98,6 +99,37 @@ class ExportHistoryTests(unittest.TestCase):
         self.assertEqual(len(again.exports_list.items), 1)
         again.set_path(str(self.root / "空目录"))
         self.assertEqual(again.exports_list.items, [])
+
+    def test_photo_checkbox_snapshot_batch_and_local_thumbnail(self):
+        path = self.save("群聊导出_1", count=2)
+        photo = path.parent / "图片" / "聊天图片" / "微信图片-0001.jpg"
+        photo.parent.mkdir(parents=True)
+        Image.new("RGB", (44, 35), "olive").save(photo)
+        book = load_workbook(path)
+        book.active["H3"] = "聊天图片"
+        book.active["H4"] = photo.name
+        book.active["H5"] = "../" + photo.name
+        book.save(path)
+        book.close()
+        host = self.window()
+        self.assertFalse(host.download_photos.isChecked())
+        host.download_photos.click()
+        self.assertIn("手机相册", host.engine_tip.text())
+        with patch.object(host, "launch") as launch:
+            host.snapshot.click()
+            self.assertTrue(launch.call_args.args[0].download_photos)
+            host.editor.setPlainText("示例群")
+            host.start_batch()
+            self.assertTrue(launch.call_args.args[0].download_photos)
+            self.assertFalse(launch.call_args.args[0].current_only)
+        host.exports_list.items[0].click()
+        links = [b for b in host.transcript.findChildren(QPushButton)
+                 if b.text() == "打开聊天图片"]
+        self.assertEqual(len(links), 1)
+        self.assertFalse(links[0].icon().isNull())
+        with patch("chat_history.QDesktopServices.openUrl") as opened:
+            links[0].click()
+            self.assertEqual(Path(opened.call_args.args[0].toLocalFile()), photo)
 
     def test_large_transcript_is_readable_without_model_limit(self):
         file = self.save("群聊导出_1", count=501)

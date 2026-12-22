@@ -9,6 +9,11 @@ build/
 dist/
 *.spec
 *.exe
+*.apk
+*.idsig
+*.jks
+*.keystore
+*.p12
 *.onnx
 *.whl
 self-test-error.txt

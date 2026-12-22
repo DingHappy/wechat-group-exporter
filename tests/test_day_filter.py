@@ -52,7 +52,7 @@ def sample():
 
 class DividerTests(unittest.TestCase):
     def test_only_bare_times_are_current(self):
-        for text in ("08:16", "8：17", "00:00", " ２３ : ５９ "):
+        for text in ("08:16", "8：17", "上午10:02", "下午 3:05", "00:00", " ２３ : ５９ "):
             self.assertEqual(divider_kind(text), "current", text)
         for text in ("昨天 17:35", "星期四 09:12", "周三", "昨天晚上 10:11",
                      "12月31日 18:00", "2025年12月31日 周三 12:32", "2025-12-31"):

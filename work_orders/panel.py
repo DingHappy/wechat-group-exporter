@@ -20,8 +20,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import crm
+import crm_ui
 from chat_history import exports
-from work_orders import intake
+from work_orders import followup_batch, intake, photo_review
+from work_orders.followup_ui import FollowupDialog
+from work_orders.evidence_ui import choose_photos, measurement_form, picture_button, vital_card
 from work_orders.review_store import CONFIRMED, FILENAME, Review, history
 from work_orders.review_widgets import (
     THEME,
@@ -42,17 +46,41 @@ from work_orders.review_widgets import (
 
 
 class Generate(QThread):
-    def __init__(self, group, rows):
+    progress = Signal(str)
+
+    def __init__(self, group, rows, folder=None, *, local=False, menu_only=False, online=False):
         super().__init__()
         self.group = group
-        self.rows = rows
+        self.rows = [dict(row) for row in rows]
+        self.folder = folder
+        self.local = local
+        self.menu_only = menu_only
+        self.online = online
+        self.match_note = ""
         self.result = None
         self.error = ""
 
     def run(self):
         try:
-            answer, meta = intake.ask(self.rows)
-            self.result = intake.prepare(self.group, self.rows, answer, meta)
+            if self.local:
+                result = intake.local_preview(self.group, self.rows)
+            else:
+                answer, meta = intake.ask(self.rows)
+                result = intake.prepare(self.group, self.rows, answer, meta)
+            self.result = photo_review.analyze(result, self.folder, self.progress.emit)
+            if self.menu_only:
+                self.result = photo_review.only_menu(self.result)
+            if self.online and self.result.get("vital_signs"):
+                self.progress.emit("正在按完整群名匹配潜客 ID…")
+                try:
+                    lead = crm.lookup(self.result["customer_name"])
+                except crm.CrmError as exc:
+                    self.match_note = str(exc)
+                else:
+                    for item in self.result["vital_signs"]:
+                        if item.get("lead_id") is None:
+                            item["lead_id"] = lead
+                    self.match_note = f"已按完整群名匹配潜客 ID {lead}，请核对测量来源。"
         except (ValueError, RuntimeError) as exc:
             self.error = str(exc)
         except Exception:  # noqa: BLE001 - Qt worker boundary, no payload in errors
@@ -77,7 +105,7 @@ def ask(parent, title, body, action):
 class OrderDialog(QWidget):
     closed = Signal()
 
-    def __init__(self, parent, destination, recent=None, suggested_group="", *, menu_message=None):
+    def __init__(self, parent, destination, recent=None, suggested_group="", *, menu_message=None, online=False):
         super().__init__(parent)
         self.setWindowTitle("工单预览 · 微信群聊导出助手")
         self.setAttribute(Qt.WA_StyledBackground)
@@ -89,6 +117,9 @@ class OrderDialog(QWidget):
         self.destination = Path(destination)
         self.recent = Path(recent) if recent else None
         self.suggested_group = suggested_group
+        self.online = online
+        self.photo_source = None
+        self.menu_only = False
         self.worker = self.imported = self.output = self.review = self.unsaved = None
         self.focused = None
         self.cards = {}
@@ -102,7 +133,12 @@ class OrderDialog(QWidget):
         preferred = self.recent / FILENAME if self.recent else None
         if menu_message is not None:
             self.new_form()
-            self.set_input(suggested_group, intake.normalize([menu_message]), "所选菜单")
+            rows = intake.normalize([menu_message])
+            if excel and excel.is_file():
+                rows = photo_review.menu_context(excel, menu_message, rows)
+                self.photo_source = excel.parent
+            self.menu_only = True
+            self.set_input(suggested_group, rows, "所选菜单")
         elif excel and excel.is_file():
             self.new_form()
             self.load_file(excel)
@@ -151,10 +187,14 @@ class OrderDialog(QWidget):
         self.info = label("", "small", True)
         actions.addWidget(self.info, 1)
         self.undo = button("撤销删除", self.restore_order, "link")
+        self.followup = button("提交跟进…", self.open_followup, "action", "plus", "#FFFFFF")
+        self.followup.setToolTip("按完整群名查询 CRM 当天记录。先预览，确认后才写入。")
         self.open_folder = button("打开目录", self.show_folder, "link")
         self.dismiss = button("返回首页" if self.parent() is not None else "关闭", self.reject)
         self.generate = button("付费识别", self.start, "primary")
-        for w in (self.undo, self.open_folder, self.dismiss, self.generate):
+        self.local = button("本地识图与测量", lambda: self.start(local=True), "soft")
+        self.local.setToolTip("免费提取菜单、加饭、少盐及相关回复，并在本机识别餐食照片、体温、血压和心率。")
+        for w in (self.undo, self.open_folder, self.dismiss, self.local, self.generate, self.followup):
             actions.addWidget(w)
         self.group.textChanged.connect(self.update_buttons)
         self.editor.textChanged.connect(self.update_buttons)
@@ -173,7 +213,8 @@ class OrderDialog(QWidget):
         line.addStretch()
         self.pick = button("导入聊天记录…", self.select_file, "soft")
         line.addWidget(self.pick)
-        content.addWidget(label("客户群名"))
+        content.addWidget(label("客户群名  ·  有测量时，仅将完整群名发至 CRM 匹配潜客 ID"
+                                if self.online else "客户群名", "key", True))
         self.group = QLineEdit()
         self.group.setPlaceholderText("填写完整群名，作为本批工单的客户名")
         self.group.setMaxLength(240)
@@ -192,13 +233,14 @@ class OrderDialog(QWidget):
         notes.addWidget(label("识别前核对", "section"))
         for title, desc in (
             ("消息范围", "每次分析一个群，最多 500 条、6 万字。"),
-            ("整份菜单", "单独导入或粘贴含日期、菜品、主食和辅食的菜单，可在本机生成一张备餐工单。"),
+            ("本地识图与测量", "免费提取菜单、加饭、少盐及相关回复，识别餐食照片、体温、血压和心率。导入 Excel 时请保留旁边的「图片」文件夹。"),
+            ("核对测量", "每次测量单独保存。对照原图确认，未测项目留空。"),
             ("付费识别", "点击「付费识别」会将正文、时间和发言人代号发至华数 DeepSeek V4.1 Flash，按用量计费。请先检查个人信息。"),
-            ("本地核对", "群名作为客户，按提出需求的原话填写群昵称。昵称字段留在本机，可在工单中修改，不入库、不派单。")):
+            ("本地核对", "群名作为客户，按提出需求的原话填写群昵称。可在工单中修改，核对后可单独提交跟进。")):
             notes.addWidget(label(title, "name"))
             notes.addWidget(label(desc, "lead", True))
         notes.addStretch()
-        notes.addWidget(label("查看历史记录无需重复付费。", "tip", True))
+        notes.addWidget(label("两种方式都在本机分析照片，不上传图片。", "tip", True))
 
     def _build_review(self):
         self.review_page = QWidget()
@@ -210,7 +252,7 @@ class OrderDialog(QWidget):
         line.addWidget(label("客户", "counter"))
         self.customer = label("", "groupTitle", True)
         line.addWidget(self.customer, 1)
-        line.addWidget(label("仅本机核对  ·  不入库、不派单", "small"))
+        line.addWidget(label("只提交已确认项  ·  血压和体温同步到血压表", "small"))
         self.customer.setMaximumHeight(56)
         self.summary = label("", "lead", True)
         self.summary.setMaximumHeight(56)
@@ -251,10 +293,10 @@ class OrderDialog(QWidget):
         self.split.addWidget(right)
         self.split.setSizes([460, 620])
         order_title = row(orders)
-        order_title.addWidget(glyph("orders"))
-        order_title.addWidget(label("识别工单", "section"))
-        self.order_count = label("", "count")
-        order_title.addWidget(self.order_count)
+        self.orders_tab = button("工单", self.show_orders, "action")
+        order_title.addWidget(self.orders_tab)
+        self.vitals_tab = button("体温、血压与心率", self.show_vitals, "revert")
+        order_title.addWidget(self.vitals_tab)
         order_title.addStretch()
         self.done_count = label("", "small")
         order_title.addWidget(self.done_count)
@@ -272,6 +314,8 @@ class OrderDialog(QWidget):
         self.form = EditForm(self)
         self.right.addWidget(self.order_list)
         self.right.addWidget(self.form)
+        self.vital_list = ScrollList(11)
+        self.right.addWidget(self.vital_list)
 
     def full_summary(self):
         dlg = QDialog(self)
@@ -286,10 +330,12 @@ class OrderDialog(QWidget):
         dlg.exec()
 
     def refresh_history(self):
-        entries, self.failures = history(self.destination)
+        entries, self.failures = history(self.destination, with_vitals=True)
         self.history_box.clear()
-        for stamp, path, name, count, _pending in entries:
+        for stamp, path, name, count, _pending, vitals, _unchecked in entries:
             text = f"{stamp:%Y-%m-%d %H:%M}    {name}   ·   {count} 张"
+            if vitals:
+                text += f" / {vitals} 次测量"
             self.history_box.addItem(text, str(path))
             self.history_box.setItemData(self.history_box.count() - 1, text, Qt.ToolTipRole)
         self.history_box.setCurrentIndex(-1)
@@ -334,19 +380,55 @@ class OrderDialog(QWidget):
             control.setEnabled(ready)
         self.editor.setReadOnly(not ready or self.imported is not None)
         self.generate.setVisible(not saved)
+        self.orders_tab.setEnabled(not editing)
+        self.vitals_tab.setEnabled(not editing)
+        self.local.setEnabled(ready and bool(self.group.text().strip() and self.editor.toPlainText().strip()))
         text = self.editor.toPlainText()
         if self.imported:
             text = self.imported[0]["text"] if len(self.imported) == 1 else ""
-        local_menu = intake.menu_entry(text) is not None
+        local_menu = self.menu_only or intake.menu_entry(text) is not None
+        self.local.setVisible(not saved and not local_menu and self.unsaved is None)
         self.generate.setText("重试本地保存" if self.unsaved is not None else
                               "识别中…" if busy else
                               "本地生成备餐工单" if local_menu else "付费识别")
         self.generate.setEnabled(not saved and not busy and (
             self.unsaved is not None or bool(self.group.text().strip() and self.editor.toPlainText().strip())))
         self.open_folder.setVisible(saved)
+        self.followup.setVisible(saved)
+        orders, measures = followup_batch.counts(self.review) if saved else (0, 0)
+        total = orders + measures
+        self.followup.setText(f"提交已确认（{total}）…" if total else "提交已确认…")
+        self.followup.setToolTip(f"预览已确认的 {orders} 张工单、{measures} 次测量，核对后分条提交。"
+                                 if total else "请先确认工单或测量，待核实的内容不会提交。")
+        self.followup.setEnabled(ready and total > 0)
+
+    def open_followup(self):
+        if (self.worker or not self.review or self.form.number is not None
+                or not any(followup_batch.counts(self.review))):
+            return
+        try:
+            crm.configured()
+        except crm.CrmError:
+            if crm_ui.CrmSettings(self).exec() != QDialog.Accepted:
+                return
+        dialog = FollowupDialog(self)
+        try:
+            dialog.setWindowModality(Qt.ApplicationModal)
+            dialog.show()
+            dialog.start()
+            if dialog.exec() == QDialog.Accepted and dialog.sent:
+                self.info.setText(dialog.sent.summary())
+        except crm.CrmError as exc:
+            self.info.setText(str(exc))
+        finally:
+            dialog.close()
+            dialog.deleteLater()
+
 
     def reset_form(self):
         self.imported = None
+        self.photo_source = None
+        self.menu_only = False
         self.source.setText("聊天记录 · 每行一条")
         self.group.clear()
         self.editor.clear()
@@ -368,18 +450,21 @@ class OrderDialog(QWidget):
             else:
                 try:
                     item = Review.load(path)
+                    self.photo_source = path.parent
                     self.unsaved = item.data
                     self.save_result()
                 except (OSError, ValueError, RecursionError):
                     self.info.setText("无法导入这份工单记录，请核对文件。")
             return
         try:
-            group, rows = intake.load_chat(path)
+            group, rows = intake.load_chat(path, include_photos=True)
             if len(group) > self.group.maxLength() or "\n" in group:
                 raise ValueError("请核实表格中的群名。")
         except Exception:  # noqa: BLE001 - malformed workbook errors from parser backends
             self.info.setText("导入失败，请选择单群 Excel、JSON 或 UTF-8 文本。每次最多 500 条、6 万字。")
             return
+        self.menu_only = False
+        self.photo_source = path.parent if path.suffix.lower() == ".xlsx" else None
         self.set_input(group, rows, path.name)
 
     def set_input(self, group, rows, source_name):
@@ -387,14 +472,15 @@ class OrderDialog(QWidget):
         self.group.setText(group)
         self.editor.setPlainText("\n\n".join(
             f"{r['id']:02d}   {r['sender']}  {r['time']}\n{r['text']}" for r in rows))
-        self.source.setText(f"已导入 {len(rows)} 条消息 · {source_name}")
-        if len(rows) == 1 and intake.menu_entry(rows[0]["text"]):
+        images = sum(bool(r.get("photo")) for r in rows)
+        self.source.setText(f"已导入 {len(rows)} 条消息 · {images} 张照片 · {source_name}")
+        if self.menu_only or (len(rows) == 1 and intake.menu_entry(rows[0]["text"])):
             self.info.setText("已识别出完整菜单，可在本机生成一张备餐工单。")
         else:
-            self.info.setText("工单识别只发送正文、时间和发言人代号，群名与昵称字段留在本机。")
+            self.info.setText("本地识图免费。付费识别会发送消息正文、时间和发言人代号，图片留在本机。")
         self.update_buttons()
 
-    def start(self):
+    def start(self, *, local=False):
         if self.worker or self.review:
             return
         if self.unsaved is not None:
@@ -410,10 +496,14 @@ class OrderDialog(QWidget):
         except ValueError as exc:
             self.info.setText(str(exc))
             return
-        self.worker = Generate(self.group.text().strip(), rows)
+        local = local or self.menu_only
+        self.worker = Generate(self.group.text().strip(), rows, self.photo_source,
+                               local=local, menu_only=self.menu_only, online=self.online)
+        self.worker.progress.connect(self.info.setText)
         self.worker.finished.connect(self.done_generating)
         self.update_buttons()
-        self.info.setText(f"正在总结 {len(rows)} 条消息并提取工单…")
+        self.info.setText("正在本机提取助餐需求、回复、图片和测量值…" if local else
+                          f"正在总结 {len(rows)} 条消息并提取工单…")
         self.worker.start()
 
     def done_generating(self):
@@ -425,12 +515,15 @@ class OrderDialog(QWidget):
             return
         self.unsaved = worker.result
         self.save_result()
+        if self.review and worker.match_note:
+            hint = self.info.text() if self.info.text().startswith("有 ") else ""
+            self.info.setText(worker.match_note + hint)
 
     def save_result(self):
         try:
-            item = Review.create(self.destination, self.unsaved)
+            item = Review.create(self.destination, self.unsaved, photo_source=self.photo_source)
         except OSError:
-            self.info.setText("写入失败，请检查保存目录后重试。重试保存不会再次付费。")
+            self.info.setText("写入失败，请检查保存目录与原图后重试。重试保存不会再次付费。")
             self.update_buttons()
             return
         except ValueError:
@@ -464,19 +557,31 @@ class OrderDialog(QWidget):
         self.render_orders()
         self.chat_list.verticalScrollBar().setValue(0)
         self.order_list.verticalScrollBar().setValue(0)
-        self.info.setText("已保存在本机  ·  可点击「定位原话」核对来源和相关回复。")
+        if item.data.get("vital_signs") and not item.data["orders"]:
+            self.show_vitals()
+        unread = sum(m.get("photo_kind") in ("待核对", "无法读取") or
+                     (m.get("photo_kind") in photo_review.DEVICES and not any(
+                         v["source_id"] == m["id"] for v in item.data.get("vital_signs", [])))
+                     for m in item.data["messages"])
+        self.info.setText(f"有 {unread} 张图片需人工核对，可在左侧补录测量。" if unread else
+                          "仅保存在本机  ·  点击照片查看原图，确认前请核对读数。")
 
     def render_chat(self):
         self.links.clear()
         for order in self.review.data["orders"]:
-            for key in ("source_ids", "context_ids"):
-                for i in order[key]:
-                    self.links[i].append((order["index"], key == "source_ids"))
+            for i in self.order_refs(order):
+                self.links[i].append((order["index"], i in order["source_ids"]))
         self.bubbles.clear()
         self.chat_list.reset()
         for msg in self.review.data["messages"]:
             i = msg["id"]
             view, bubble = message_view(msg, self.links[i], self.jump_order)
+            if msg.get("photo"):
+                bubble.setText("聊天图片" if msg.get("photo_sha256") else "原图不可用，请对照导出记录")
+                line = row(view.layout(), 5)
+                line.addWidget(picture_button(self, i))
+                line.addWidget(button("补录测量", lambda n=i: measurement_form(self, source=n), "link"))
+                line.addStretch()
             self.chat_list.box.addWidget(view)
             self.bubbles[i] = (view, bubble)
         self.chat_count.setText(str(len(self.bubbles)))
@@ -487,7 +592,7 @@ class OrderDialog(QWidget):
         orders = self.review.data["orders"]
         count = len(orders)
         done = sum(o["preview_status"] == CONFIRMED for o in orders)
-        self.order_count.setText(str(count))
+        self.orders_tab.setText(f"工单  {count}")
         self.done_count.setText(f"已确认 {done} / {count}")
         self.progress.setRange(0, max(1, count))
         self.progress.setValue(done)
@@ -507,7 +612,95 @@ class OrderDialog(QWidget):
         self.highlight(self.focused)
         if y:
             QTimer.singleShot(0, self, lambda: self.order_list.verticalScrollBar().setValue(y))
+        self.show_orders()
         self.update_buttons()
+
+    @staticmethod
+    def order_refs(order):
+        return list(dict.fromkeys(order["source_ids"] + order["context_ids"] + order.get("photo_ids", [])))
+
+    def order_photos(self, box, order):
+        if not any(m.get("photo_sha256") for m in self.review.data["messages"]):
+            return
+        ids = order.get("photo_ids", [])
+        line = row(box)
+        line.addWidget(label(f"相关图片  {len(ids)}", "meta"))
+        line.addStretch()
+        line.addWidget(button("选择图片", lambda: choose_photos(self, order["index"]), "ref"))
+        for source in ids:
+            box.addWidget(picture_button(self, source, large=True), 0, Qt.AlignLeft)
+
+    def set_mode(self, vitals):
+        self.right.setCurrentWidget(self.vital_list if vitals else self.order_list)
+        count = len(self.review.data.get("vital_signs", []))
+        self.vitals_tab.setText(f"体温、血压与心率  {count}")
+        for control, selected in ((self.vitals_tab, vitals), (self.orders_tab, not vitals)):
+            control.setObjectName("action" if selected else "revert")
+            control.style().unpolish(control)
+            control.style().polish(control)
+        self.done_count.setVisible(not vitals)
+        self.progress.setVisible(not vitals and bool(self.cards))
+
+    def show_orders(self):
+        self.set_mode(False)
+
+    def show_vitals(self):
+        self.set_mode(True)
+        self.update_buttons()
+        index = self.history_box.currentIndex()
+        if index >= 0:
+            title = self.history_box.currentText()
+            if title.endswith("次测量"):
+                title = title.rsplit(" / ", 1)[0]
+            if self.review.data.get("vital_signs"):
+                title += f" / {len(self.review.data['vital_signs'])} 次测量"
+            self.history_box.setItemText(index, title)
+            self.history_box.setToolTip(title)
+        self.vital_list.reset()
+        box = self.vital_list.box
+        items = self.review.data.get("vital_signs", [])
+        top = row(box)
+        done = sum(v["preview_status"] == CONFIRMED for v in items)
+        top.addWidget(label(f"已确认 {done} / {len(items)}", "small"))
+        top.addStretch()
+        if self.online and any(v["preview_status"] != CONFIRMED and v.get("lead_id") is None
+                               for v in items):
+            match = button("按群名匹配", self.match_customer, "soft")
+            match.setToolTip("仅将本批完整群名发至 CRM，补全待核实记录中的空白潜客 ID。")
+            top.addWidget(match)
+        top.addWidget(button("补录测量", lambda: measurement_form(self), "revert"))
+        box.addWidget(label("请对照原话和仪表核实。提交血压或体温时，实测时间留空会使用微信消息时间。心率仅存跟进。", "tip", True))
+        for i, item in enumerate(items):
+            box.addWidget(vital_card(self, i, item))
+        if not items:
+            box.addWidget(label("暂无测量记录。若照片未能读清，可以手动补录。", "lead", True))
+
+    def match_customer(self):
+        if not self.online or not self.review:
+            return
+        group = self.review.data["customer_name"]
+        try:
+            lead = crm_ui.query(self, "正在按完整群名匹配潜客 ID…", lambda: crm.lookup(group))
+        except crm.CrmError as exc:
+            self.info.setText(str(exc))
+            return
+        if self.apply_change(self.review.match_vitals, group, lead):
+            self.show_vitals()
+            self.info.setText(f"已补全待核实测量的潜客 ID {lead}，仅保存到本机。")
+
+    def locate_vital(self, source):
+        self.search.clear()
+        self.highlight(None, source)
+        self.chat_list.reveal(self.bubbles[source][0])
+        self.info.setText(f"已定位测量来源  ·  消息 {source:02d}")
+
+    def change_vital(self, index, remove):
+        if remove and not ask(self, "删除这条测量记录？", "仅移除本机测量记录，保留原始消息和照片。", "删除"):
+            return
+        action = self.review.delete_vital if remove else self.review.confirm_vital
+        if self.apply_change(action, index):
+            self.show_vitals()
+            self.info.setText("已更新本机测量记录，未写入数据库。")
 
     def highlight(self, number, match=None):
         self.focused = number
@@ -516,7 +709,7 @@ class OrderDialog(QWidget):
             active(card, n == number)
         if number is not None:
             order = self.review.order(number)
-            refs = set(order["source_ids"] + order["context_ids"])
+            refs = set(self.order_refs(order))
         for i, (_, bubble) in self.bubbles.items():
             active(bubble, i == match if match else i in refs)
 
@@ -529,21 +722,27 @@ class OrderDialog(QWidget):
 
     def locate(self, number):
         order = self.review.order(number)
-        ids = order["source_ids"] + order["context_ids"]
+        ids = self.order_refs(order)
         i = (ids.index(self.last_ref)+1) % len(ids) if (
             self.focused == number and self.last_ref in ids) else 0
-        self.search.clear()
-        self.highlight(number)
-        self.last_ref = ids[i]
-        self.chat_list.reveal(self.bubbles[ids[i]][0])
+        self.locate_message(number, ids[i])
         kind = "原话" if ids[i] in order["source_ids"] else "关联回复"
         self.info.setText(f"工单 {number:02d}  ·  {kind}  {i+1} / {len(ids)}"
                           + ("    再次点击可切换" if len(ids) > 1 else ""))
+
+    def locate_message(self, number, msg_id, *, progress=False):
+        self.search.clear()
+        self.highlight(number, match=msg_id if progress else None)
+        self.last_ref = msg_id
+        self.chat_list.reveal(self.bubbles[msg_id][0])
+        if progress:
+            self.info.setText(f"工单 {number:02d}  ·  后续进展  ·  消息 {msg_id:02d}")
 
     def jump_order(self, msg_id):
         if self.form.number is not None:
             self.info.setText("请先保存或取消当前编辑。")
             return
+        self.show_orders()
         choices = [n for n, _ in self.links[msg_id]]
         if not choices:
             return
@@ -640,6 +839,8 @@ class OrderDialog(QWidget):
         index = self.history_box.currentIndex()
         title = self.history_box.currentText().rsplit("   ·   ", 1)[0]
         title += f"   ·   {len(self.cards)} 张"
+        if self.review.data.get("vital_signs"):
+            title += f" / {len(self.review.data['vital_signs'])} 次测量"
         self.history_box.setItemText(index, title)
         self.history_box.setItemData(index, title, Qt.ToolTipRole)
         self.history_box.setToolTip("本机识别时间  ·  " + title)
@@ -686,19 +887,23 @@ class HistoryList(ScrollList):
         self.setMinimumHeight(76)
 
     def refresh(self, destination, *, chats=False):
-        entries, failures = exports(destination) if chats else history(destination)
+        entries, failures = exports(destination) if chats else history(destination, with_vitals=True)
         self.reset()
         self.items = []
         action = "查看聊天" if chats else "查看工单"
-        for stamp, path, name, total, detail in entries:
+        for stamp, path, name, total, detail, *measurements in entries:
             if chats:
                 summary = f"{stamp:%Y-%m-%d %H:%M}  ·  {total} 条"
                 status = detail
                 pending = False
             else:
                 summary = f"{stamp:%Y-%m-%d %H:%M}    ·    {total} 张工单"
-                pending = detail
-                status = f"{pending} 张待核实" if pending else ("全部已确认" if total else "无工单")
+                vitals, unchecked = measurements
+                if vitals:
+                    summary += f" / {vitals} 次测量"
+                pending = detail + unchecked
+                unit = "项" if vitals else "张"
+                status = f"{pending} {unit}待核实" if pending else ("全部已确认" if total or vitals else "无工单")
             target = path if chats else path.parent
             tile = button("", lambda p=target: self.requested.emit(str(p)), "historyRow")
             tile.setAccessibleName(f"{name}  {summary}  {status}，{action}")

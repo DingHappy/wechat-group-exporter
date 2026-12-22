@@ -43,11 +43,31 @@ class Block:
     pixels: np.ndarray
     side: str
     edge: bool
+    position: int = 0
+
+
+def message_spans(pixels):
+    ink = np.any(pixels != BACKGROUND, axis=2)
+    spans = []
+    for start, end in _runs(ink.any(axis=1), 25):
+        side = _direction(ink[start:end])
+        # An attached quote has no avatar and sits close below the bubble.
+        if (
+            spans
+            and side == "center"
+            and spans[-1][2] != "center"
+            and start - spans[-1][1] <= 44
+        ):
+            spans[-1] = (spans[-1][0], end, spans[-1][2])
+        else:
+            spans.append((start, end, side))
+    return spans
 
 
 def _blocks(pages: list[Page], notify: Callable[[str], None]) -> Iterator[Block]:
     """Keep overlap pixels only once, retaining an unfinished bubble across pages."""
     carry = np.empty((0, CHAT_BOX[2], 3), dtype=np.uint8)
+    cursor = -sum(shift for _, shift in pages)
     at_start = True
     for index in reversed(range(len(pages))):
         path, shift = pages[index]
@@ -59,21 +79,7 @@ def _blocks(pages: list[Page], notify: Callable[[str], None]) -> Iterator[Block]
                 raise ValueError("截图尺寸与当前微信识别布局不匹配。")
             chunk = np.asarray(image.crop((0, 298, 1124, 298 + height)).convert("RGB"))
         pixels = np.concatenate((carry, chunk))
-        ink = np.any(pixels != BACKGROUND, axis=2)
-        spans = []
-        for start, end in _runs(ink.any(axis=1), 25):
-            side = _direction(ink[start:end])
-            # An attached quote has no avatar and sits close below the bubble.
-            if (
-                spans
-                and side == "center"
-                and spans[-1][2] != "center"
-                and start - spans[-1][1] <= 44
-            ):
-                spans[-1] = (spans[-1][0], end, spans[-1][2])
-            else:
-                spans.append((start, end, side))
-
+        spans = message_spans(pixels)
         cut = len(pixels)
         if index and spans and len(pixels) - spans[-1][1] <= 44:
             # Wait for the next screen before deciding if the last run is complete.
@@ -83,11 +89,12 @@ def _blocks(pages: list[Page], notify: Callable[[str], None]) -> Iterator[Block]
                 cut = spans.pop()[0]
         for start, end, side in spans:
             edge = (at_start and start == 0) or (not index and end == len(pixels))
-            yield Block(pixels[start:end], side, edge)
+            yield Block(pixels[start:end], side, edge, cursor + start)
         if len(pixels) - cut > 8000:
             # An unbroken image or a layout change must not grow the buffer forever.
-            yield Block(pixels[cut:], "center", True)
+            yield Block(pixels[cut:], "center", True, cursor + cut)
             cut = len(pixels)
+        cursor += cut
         carry = pixels[cut:].copy()
         at_start = at_start and cut == 0
         notify(f"正在整理第 {len(pages) - index} / {len(pages)} 屏")
@@ -179,7 +186,7 @@ def _read(block: Block, ocr: Recognizer) -> Message:
     sender = sender or "群成员"
     body = pixels[56:] if left else pixels
     if len(body) >= 114:
-        stripe = body[:, 205:228] if left else body[:, 927:950]
+        stripe = body[:, 192:208] if left else body[:, 927:950]
         if left:
             color = np.all(stripe == 255, axis=2)
         else:
@@ -207,8 +214,10 @@ def _escape(value: str) -> str:
 
 
 class Spreadsheet:
-    def __init__(self, book, title: str, context: str):
+    def __init__(self, book, title: str, context: str, *, photos=False):
         self.book = book
+        self.photos = photos
+        self.capacity = SHEET_ROWS // 2 if photos else SHEET_ROWS
         self.title = title
         self.context = context
         self.count = 0
@@ -263,13 +272,16 @@ class Spreadsheet:
         self._new_sheet()
 
     def _new_sheet(self):
-        number = self.count // SHEET_ROWS + 1
+        number = self.count // self.capacity + 1
         self.sheet = self.book.add_worksheet("聊天记录" if number == 1 else f"聊天记录 {number}")
         sheet = self.sheet
         sheet.hide_gridlines(2)
         sheet.freeze_panes(3, 2)
         for col, width in enumerate((11, 25, 22, 17, 71, 14, 16)):
             sheet.set_column(col, col, width)
+        if self.photos:
+            sheet.set_column(7, 7, 25)
+            sheet.write_url(0, 7, "external:图片/聊天图片", self.styles[0][1], "打开聊天图片文件夹")
         sheet.set_row(0, 35)
         sheet.merge_range(0, 0, 0, 6, self.title, self.heading)
         sheet.set_row(1, 43)
@@ -278,7 +290,8 @@ class Spreadsheet:
         sheet.write_row(
             2,
             0,
-            ["序号", "微信时间分组", "发言人", "类型", "消息内容", "识别提示", "原始画面"],
+            ["序号", "微信时间分组", "发言人", "类型", "消息内容", "识别提示", "原始画面"]
+            + (["聊天图片"] if self.photos else []),
             self.columns,
         )
         sheet.set_landscape()
@@ -286,11 +299,11 @@ class Spreadsheet:
         sheet.repeat_rows(0, 2)
         sheet.set_tab_color("#126F73")
 
-    def append(self, item, label, evidence):
-        if self.count and self.count % SHEET_ROWS == 0:
+    def append(self, item, label, evidence, photo=None):
+        if self.count and self.count % self.capacity == 0:
             self.finish()
             self._new_sheet()
-        row = 3 + self.count % SHEET_ROWS
+        row = 3 + self.count % self.capacity
         plain, link = self.styles[self.count % 2]
         self.count += 1
         sheet = self.sheet
@@ -304,10 +317,12 @@ class Spreadsheet:
         )
         if sheet.write_url(row, 6, "external:" + evidence, link, "查看截图") != 0:
             raise RuntimeError("写入 Excel 截图链接失败。")
+        if photo and sheet.write_url(row, 7, "external:" + photo, link, Path(photo).name) != 0:
+            raise RuntimeError("写入 Excel 聊天图片链接失败。")
 
     def finish(self):
         if self.count:
-            self.sheet.autofilter(2, 0, 3 + (self.count - 1) % SHEET_ROWS, 6)
+            self.sheet.autofilter(2, 0, 3 + (self.count - 1) % self.capacity, 7 if self.photos else 6)
 
 
 @dataclass(frozen=True)
@@ -367,7 +382,17 @@ def prepare_preview(group, pages, folder, notify, stop) -> GroupPreview:
     return GroupPreview(group, len(pages), tuple(images))
 
 
-def _batch_items(batch, pages, notify, staging):
+def _cloud_rows(messages, path, links, consumed, count):
+    # The model can merge or omit rows. Only associate a photo when the
+    # block count and the positions of the media messages both agree.
+    expected = {i for i in range(1, count + 1) if i + consumed in links}
+    media = {i for i, msg in enumerate(messages, 1) if msg.kind == "图文或其他"}
+    aligned = len(messages) == count and expected == media
+    for i, item in enumerate(messages, 1):
+        yield item, path, links.get(consumed + i) if aligned else None
+
+
+def _batch_items(batch, pages, notify, staging, links):
     # Only a contiguous prefix can have succeeded. Count source blocks, not
     # model rows: a sheet may contain timestamps, quotes and repeated messages.
     consumed = 0
@@ -375,14 +400,13 @@ def _batch_items(batch, pages, notify, staging):
         image = batch.preview.images[i]
         path = f"图片/华数{i + 1:06d}.png"
         (staging / path).write_bytes(image.read())
-        for item in messages:
-            yield item, path
+        yield from _cloud_rows(messages, path, links, consumed, image.block_count)
         consumed += image.block_count
     if len(batch.results) < len(batch.preview.images):
-        yield from _local_items(pages, notify, staging, skip=consumed)
+        yield from _local_items(pages, notify, staging, links, skip=consumed)
 
 
-def _local_items(pages, notify, staging, *, skip=0):
+def _local_items(pages, notify, staging, links, *, skip=0):
     notify("正在加载本地文字识别模型")
     ocr = Recognizer()
     for number, block in enumerate(_blocks(pages, notify), 1):
@@ -390,13 +414,17 @@ def _local_items(pages, notify, staging, *, skip=0):
             continue
         path = f"图片/{number:06d}.png"
         Image.fromarray(block.pixels).save(staging / path, compress_level=3)
-        yield _read(block, ocr), path
+        item = _read(block, ocr)
+        if number in links:
+            item = Message("图文或其他", item.sender, "聊天图片", item.review)
+        yield item, path, links.get(number)
 
 
 def write_report(
     folder: Path, group: str, pages: list[Page], reason: str, notify: Callable[[str], None],
     *, cloud_items: list[Message] | None = None,
     cloud_batch: BatchTranscript | None = None,
+    photos=None,
 ) -> dict:
     """Write Excel, Markdown and evidence into a fresh per-group directory."""
     if not pages:
@@ -427,16 +455,20 @@ def write_report(
     with tempfile.TemporaryDirectory(dir=folder, prefix="整理中-") as temp:
         staging = Path(temp)
         (staging / pictures.name).mkdir()
+        links = photos.publish(pages, staging) if photos else {}
+        if photos:
+            context += f" 聊天图片保存 {len(links)} 张，尝试 {len(photos.attempts)} 张。"
         if cloud_batch is not None:
-            items = _batch_items(cloud_batch, pages, notify, staging)
+            items = _batch_items(cloud_batch, pages, notify, staging, links)
         elif cloud_items is None:
-            items = _local_items(pages, notify, staging)
+            items = _local_items(pages, notify, staging, links)
         else:
             if len(pages) != 1:
                 raise ValueError("单屏预览与截图数量不一致。")
             with Image.open(pages[0][0]) as screen:
                 screen.crop(CHAT_BOX).save(staging / "图片/画面.png")
-            items = ((item, "图片/画面.png") for item in cloud_items)
+            count = sum(1 for _ in _blocks(pages, notify)) if links else 0
+            items = _cloud_rows(cloud_items, "图片/画面.png", links, 0, count)
         options["tmpdir"] = temp
         label = "未显示时间"
         texts = 0
@@ -444,21 +476,25 @@ def write_report(
             (staging / md.name).open("w", encoding="utf-8-sig") as doc,
             xlsxwriter.Workbook(str(staging / xlsx.name), options) as book,
         ):
-            table = Spreadsheet(book, f"{group} · 聊天记录", context)
+            table = Spreadsheet(book, f"{group} · 聊天记录", context, photos=bool(links))
+            unlinked = set(links.values())
             doc.write(f"# {_escape(group)} · 聊天记录\n\n{_escape(context)}\n\n")
-            for item, path in items:
+            for item, path, photo in items:
                 if item.kind == "时间":
                     label = item.text
                     doc.write(f"## {_escape(label)}　[时间截图]({path})\n\n")
                     continue
-                table.append(item, label, path)
+                table.append(item, label, path, photo)
                 if item.kind in ("文字", "文字及引用"):
                     texts += 1
                 review = "　〔请核对〕" if item.review else ""
                 doc.write(
-                    f"**{_escape(item.sender)}**　{_escape(item.text)}{review}　[原图]({path})\n\n"
+                    f"**{_escape(item.sender)}**　{_escape(item.text)}{review}　[截图]({path})\n\n"
                 )
-                if (cloud_items is None and not path.startswith("图片/华数")
+                if photo:
+                    doc.write(f"[打开聊天图片]({photo})\n\n![消息 {table.count}]({photo})\n\n")
+                    unlinked.discard(photo)
+                elif (cloud_items is None and not path.startswith("图片/华数")
                         and item.kind in ("边界片段", "图文或其他")):
                     doc.write(f"![消息 {table.count}]({path})\n\n")
             if not table.count:
@@ -468,7 +504,14 @@ def write_report(
                 table.sheet.write_url(
                     3, 6, "external:图片/画面.png", table.styles[0][1], "查看画面"
                 )
+            if unlinked:
+                doc.write("## 聊天图片（请对照截图核实消息）\n\n")
+                for photo in sorted(unlinked):
+                    doc.write(f"[{Path(photo).name}]({photo})\n\n")
             table.finish()
         for destination in (pictures, md, xlsx):
             (staging / destination.name).rename(destination)
-    return {"rows": table.count, "texts": texts, "xlsx": str(xlsx), "md": str(md)}
+    result = {"rows": table.count, "texts": texts, "xlsx": str(xlsx), "md": str(md)}
+    if photos:
+        result.update(photos=len(links), attempts=len(photos.attempts))
+    return result

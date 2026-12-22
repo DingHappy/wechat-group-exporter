@@ -4,6 +4,8 @@ import threading
 from pathlib import Path
 
 import api_key
+import crm
+import crm_ui
 
 from batch import Job, adb_location, explain, run_job, split_names
 from chat_history import TranscriptPage
@@ -324,10 +326,10 @@ class Worker(QThread):
         self.chat_approved = False
         self.key = ""
 
-    def confirm_chat(self, name):
+    def confirm_chat(self, name, event="confirm_chat"):
         self.chat_approved = False
         self.chat_decision.clear()
-        self.event.emit("confirm_chat", name, "")
+        self.event.emit(event, name, "")
         while not self.chat_decision.wait(0.2):
             if self.stop.is_set():
                 return False
@@ -355,6 +357,7 @@ class Worker(QThread):
                     self.event.emit("device", "", phone.connect())
                 else:
                     phone.confirm_chat = self.confirm_chat
+                    phone.manual_open = lambda name: self.confirm_chat(name, "open_chat")
                     phone.batch_targets = self.job.groups
                     run_job(self.job, phone, self.stop, self.event.emit,
                             approve_image=self.approve_image, approve_group=self.approve_image)
@@ -420,7 +423,12 @@ class Window(QWidget):
         )
         self.worker_factory = worker_factory
         self.worker = None
-        self.entries = {}
+        self.manual_entries = {}
+        self.entries = self.manual_entries
+        self.online = False
+        self.online_ids = {}
+        self.crm_query = None
+        self.crm_reselect = {}
         self.batch_folder = None
         self.messages = []
         self.quit_after = False
@@ -445,11 +453,14 @@ class Window(QWidget):
         for name, selected in self.state.get("groups", []):
             if name and name not in self.entries:
                 self.insert(name, selected)
-        self.changed()
+        if self.state.get("online_groups") is True:
+            self.source_mode.setChecked(True)
+        else:
+            self.changed()
         self.hotkey = QShortcut(QKeySequence("Ctrl+Return"), self)
         self.hotkey.activated.connect(self.add_groups)
         initial = "groups"
-        if not self.entries:
+        if not self.online and not self.entries:
             if self.exports_list.items:
                 initial = "exports"
             elif self.history_list.items:
@@ -469,7 +480,8 @@ class Window(QWidget):
 
     def store_state(self):
         state = {
-            "groups": [[name, entry.check.isChecked()] for name, entry in self.entries.items()],
+            "online_groups": self.online,
+            "groups": [[name, entry.check.isChecked()] for name, entry in self.manual_entries.items()],
             "destination": self.path.text(),
             "limit": 0 if self.all_pages.isChecked() else self.limit.value(),
             "today_only": self.today.isChecked(),
@@ -522,7 +534,9 @@ class Window(QWidget):
         inputs.setSpacing(10)
         left.addWidget(self.group_inputs)
         title = row(inputs)
-        title.addWidget(label("选择群聊", "section"))
+        self.source_mode = crm_ui.SourceSwitch()
+        self.source_mode.toggled.connect(self.change_source)
+        title.addWidget(self.source_mode)
         self.counter = label("", "counter")
         title.addWidget(self.counter)
         title.addStretch()
@@ -533,9 +547,24 @@ class Window(QWidget):
         self.editor.setPlaceholderText("每行输入一个完整群名，支持批量粘贴")
         self.editor.setAccessibleName("要添加的微信群名，每行一个")
         inputs.addWidget(self.editor)
-        tools = row(inputs)
-        tools.addWidget(label("⌘ + Return 快速添加" if sys.platform == "darwin" else "Ctrl + Enter 快速添加"))
+        self.crm_search = QLineEdit()
+        self.crm_search.setClearButtonEnabled(True)
+        self.crm_search.setPlaceholderText("搜索群名或潜客 ID")
+        self.crm_search.setAccessibleName("筛选线上群名")
+        self.crm_search.textChanged.connect(self.filter_online)
+        tools = row(inputs, 6)
+        tools.addWidget(self.crm_search, 1)
+        self.quick_tip = label("⌘ + Return 快速添加" if sys.platform == "darwin" else "Ctrl + Enter 快速添加")
+        tools.addWidget(self.quick_tip)
+        self.crm_settings = button("CRM 密钥设置", self.configure_crm, "link")
+        self.crm_load = button("刷新", self.load_online, "link")
+        self.crm_load.setToolTip("群名会自动加载。点击可重新读取最新清单。")
+        tools.addWidget(self.crm_load)
+        tools.addWidget(self.crm_settings)
         tools.addStretch()
+        self.online_controls = [self.crm_search, self.crm_settings, self.crm_load]
+        for control in self.online_controls:
+            control.hide()
         self.add = button("添加到清单", self.add_groups, "soft", "add", "#0A7960")
         tools.addWidget(self.add)
         self.exports_list = HistoryList()
@@ -555,6 +584,7 @@ class Window(QWidget):
         self.listbox.setContentsMargins(0, 0, 4, 0)
         self.listbox.setSpacing(8)
         self.empty = label("添加群名后，可在这里勾选多个群。")
+        self.empty.setWordWrap(True)
         self.empty.setAlignment(Qt.AlignCenter)
         self.empty.setMinimumHeight(74)
         self.listbox.addWidget(self.empty)
@@ -580,7 +610,8 @@ class Window(QWidget):
         self.exports_list.setVisible(tab == "exports")
         self.history_list.setVisible(tab == "orders")
         self.list_hint.setText({
-            "groups": "按清单顺序逐群导出，群名与勾选状态保存在本机。",
+            "groups": ("仅查询群名和潜客 ID。新测量会按完整群名在线匹配，已选群始终显示。" if self.online else
+                       "按清单顺序逐群导出，群名与勾选状态保存在本机。"),
             "exports": "点击记录可查看本机聊天内容。最近导出的排在最前。",
             "orders": "点击记录可核对本地工单，无需连接手机或再次付费。",
         }[tab])
@@ -672,7 +703,12 @@ class Window(QWidget):
         size.addWidget(label("屏", "key"))
         rule(right)
         files = row(right)
-        files.addWidget(label("每群单独保存", "key"))
+        self.download_photos = QCheckBox("同时下载聊天图片")
+        self.download_photos.setToolTip(
+            "打开完整可见的照片，通过微信保存到手机相册，再复制到导出目录。"
+            "表情、视频、截断或无法核实的图片保留截图。"
+        )
+        files.addWidget(self.download_photos)
         files.addStretch()
         self.order_preview = button("工单预览…", self.preview_orders, "soft")
         self.order_preview.setToolTip("查看历史识别记录，对照原话编辑和确认本地工单")
@@ -699,6 +735,7 @@ class Window(QWidget):
         self.engine_tip.setWordWrap(True)
         self.engine_tip.setMinimumHeight(58)
         right.addWidget(self.engine_tip)
+        self.download_photos.toggled.connect(self.update_engine)
         self.today.toggled.connect(self.update_engine)
         self.recognition.currentIndexChanged.connect(self.update_engine)
         self.update_engine()
@@ -706,6 +743,18 @@ class Window(QWidget):
     def update_engine(self):
         cloud = self.recognition.currentData()
         self.recognition.setToolTip(self.recognition.currentText())
+        photos = self.download_photos.isChecked()
+        self.snapshot.setToolTip(
+            "只导出当前屏，不翻页。会打开可识别的照片并保存到手机相册和电脑。" if photos
+            else "先在手机中打开目标群。只读取当前一屏，不切群、不翻页。"
+        )
+        if photos:
+            self.engine_tip.setText(
+                ("仅下载已确认当日的照片。" if self.today.isChecked() else "")
+                + "照片会保存到手机相册和电脑，请勿操作手机。"
+                + ("预览确认后上传截图，按用量计费。" if cloud else "无法核实的图片保留截图。")
+            )
+            return
         if self.today.isChecked():
             self.engine_tip.setText(
                 "按微信居中的时间（如 08:16）筛选当日消息。"
@@ -769,6 +818,124 @@ class Window(QWidget):
         self.entries[name] = entry
         self.listbox.insertWidget(self.listbox.count() - 1, entry)
 
+    def change_source(self, online):
+        self.online = online
+        if self.online:
+            self.entries = {}
+        else:
+            self.clear_online()
+            self.crm_reselect.clear()
+            self.entries = self.manual_entries
+        for entry in self.manual_entries.values():
+            entry.setVisible(not self.online)
+        for control in (self.editor, self.add, self.quick_tip):
+            control.setVisible(not self.online)
+        for control in self.online_controls:
+            control.setVisible(self.online)
+        self.switch_list("groups")
+        if self.online:
+            self.load_online()
+        else:
+            self.empty.setText("添加群名后，可在这里勾选多个群。")
+            self.changed()
+            self.status.setText("手动输入")
+            self.set_detail("手动清单已恢复。")
+
+    def clear_online(self):
+        if self.entries is not self.manual_entries:
+            for entry in self.entries.values():
+                self.listbox.removeWidget(entry)
+                entry.hide()
+                entry.deleteLater()
+            self.entries.clear()
+        self.online_ids.clear()
+        self.crm_search.clear()
+
+    def configure_crm(self):
+        dialog = crm_ui.CrmSettings(self)
+        if dialog.exec() == QDialog.Accepted:
+            self.clear_online()
+            self.load_online()
+        dialog.deleteLater()
+
+    def load_online(self):
+        if self.worker or not self.online:
+            return
+        self.crm_reselect = {n: self.online_ids[n] for n in self.selected()}
+        self.clear_online()
+        self.changed()
+        self.crm_load.setVisible(False)
+        self.crm_search.setEnabled(False)
+        try:
+            saved = api_key.has_saved_key(crm=True)
+        except (OSError, RuntimeError):
+            self.online_error("无法读取 CRM 密钥，请检查本机配置。")
+            return
+        if not saved:
+            self.online_error("请在「CRM 密钥设置」中保存密钥，保存后会自动加载群名。")
+            return
+        self.empty.setText("正在加载线上群名…")
+        self.status.setText("正在加载线上群名…")
+        self.set_detail("只读查询 CRM，不会上传聊天记录或照片。")
+        self.crm_settings.setEnabled(False)
+        # Reuse an in-flight lookup on a rapid off/on toggle. Settings cannot
+        # change while this request is in progress.
+        if self.crm_query is None:
+            self.crm_query = crm_ui.Query(crm.groups)
+            self.crm_query.finished.connect(self.online_loaded)
+            self.crm_query.start()
+
+    def online_error(self, message):
+        self.empty.setText(message)
+        if not self.worker:
+            self.status.setText("未加载线上群名")
+            self.set_detail(message)
+
+    def online_loaded(self):
+        query, self.crm_query = self.crm_query, None
+        query.deleteLater()
+        self.crm_settings.setEnabled(not self.worker)
+        if self.quit_after:
+            if not self.worker:
+                self.close()
+            return
+        if not self.online:
+            return
+        self.crm_load.setVisible(True)
+        self.crm_load.setText("重试" if query.error else "刷新")
+        self.crm_load.setEnabled(not self.worker)
+        previous, self.crm_reselect = self.crm_reselect, {}
+        if query.error:
+            self.online_error(query.error)
+            return
+        found = query.result
+        self.online_ids = {n: ident for n, ident in found.items() if ident is not None}
+        for name, ident in self.online_ids.items():
+            self.insert(name, previous.get(name) == ident)
+            entry = self.entries[name]
+            entry.remove.hide()
+            entry.check.setEnabled(not self.worker)
+            entry.show_state(f"ID {ident}")
+        skipped = len(found) - len(self.entries)
+        self.empty.setText("暂无可用的线上群名。")
+        self.changed()
+        self.crm_search.setEnabled(not self.worker and bool(self.entries))
+        if not self.worker:
+            self.status.setText(f"已加载 {len(self.entries)} 个线上群")
+            self.set_detail(f"跳过 {skipped} 个重名群，请在 CRM 核对。" if skipped else "勾选需要导出的群聊。")
+
+    def filter_online(self):
+        if not self.online:
+            return
+        text = self.crm_search.text().strip().casefold()
+        for name, entry in self.entries.items():
+            match = text in name.casefold() or text in str(self.online_ids[name])
+            entry.setVisible(match or entry.check.isChecked())
+        self.all_button.setEnabled(not text and bool(self.entries) and not self.worker)
+        if self.entries:
+            self.empty.setText("未找到符合条件的群名。")
+            self.empty.setVisible(not any(not e.isHidden() for e in self.entries.values()))
+
     def discard(self, name):
         if self.worker:
             return
@@ -779,7 +946,7 @@ class Window(QWidget):
         self.changed()
 
     def add_groups(self):
-        if self.worker:
+        if self.worker or self.online:
             return
         groups = split_names(self.editor.toPlainText())
         if not groups:
@@ -809,7 +976,7 @@ class Window(QWidget):
         self.changed()
 
     def refresh_action(self):
-        typed = split_names(self.editor.toPlainText())
+        typed = not self.online and split_names(self.editor.toPlainText())
         self.add.setEnabled(not self.worker and bool(typed))
         self.start.setEnabled(not self.worker and bool(self.selected() or typed))
 
@@ -825,6 +992,7 @@ class Window(QWidget):
             e.update_style()
             if e.note.text() in ("未选择", "等待导出"):
                 e.show_state("等待导出" if e.check.isChecked() else "未选择")
+        self.filter_online()
         self.refresh_action()
         self.store_state()
 
@@ -843,7 +1011,7 @@ class Window(QWidget):
         if self.worker or self.order_page:
             return
         page = OrderDialog(self.pages, self.path.text(), recent, group,
-                           menu_message=menu_message)
+                           menu_message=menu_message, online=self.online)
         self.order_page = page
         self.home_size = self.size()
         self.home_position = self.pos()
@@ -891,7 +1059,8 @@ class Window(QWidget):
 
     def save_current(self):
         self.launch(Job((), Path(self.path.text()), 1, current_only=True,
-                        deepseek=self.recognition.currentData(), today_only=self.today.isChecked()))
+                        deepseek=self.recognition.currentData(), today_only=self.today.isChecked(),
+                        download_photos=self.download_photos.isChecked()))
 
     def approve_image(self, preview):
         worker = self.worker
@@ -902,7 +1071,7 @@ class Window(QWidget):
             if worker:
                 worker.decision.set()
 
-    def confirm_chat(self, name):
+    def confirm_chat(self, name, *, manual=False):
         worker = self.worker
         if not worker:
             return
@@ -910,11 +1079,20 @@ class Window(QWidget):
             if worker.stop.is_set():
                 return
             box = QMessageBox(self)
-            box.setWindowTitle("确认当前群聊")
             box.setTextFormat(Qt.PlainText)
-            box.setText(f"请看手机，当前打开的是「{name}」吗？")
-            box.setInformativeText("助手没能从标题认出这个群。继续后，聊天记录将保存在该群名下。")
-            proceed = box.addButton("是，继续导出", QMessageBox.AcceptRole)
+            if manual:
+                box.setWindowTitle("在手机上打开群聊")
+                box.setText(f"请在手机微信中打开「{name}」")
+                box.setInformativeText(
+                    "未能自动确认目标群。请手动搜索并进入群聊，收起键盘后再继续。"
+                    "无需安装输入法，助手会重新核对当前页面。"
+                )
+                proceed = box.addButton("已打开，核对群名", QMessageBox.AcceptRole)
+            else:
+                box.setWindowTitle("确认当前群聊")
+                box.setText(f"请看手机，当前打开的是「{name}」吗？")
+                box.setInformativeText("助手没能从标题认出这个群。继续后，聊天记录将保存在该群名下。")
+                proceed = box.addButton("是，继续导出", QMessageBox.AcceptRole)
             skip = box.addButton("跳过此群", QMessageBox.RejectRole)
             box.setDefaultButton(skip)
             box.setEscapeButton(skip)
@@ -927,7 +1105,7 @@ class Window(QWidget):
     def start_batch(self):
         if self.worker:
             return
-        if self.editor.toPlainText().strip():
+        if not self.online and self.editor.toPlainText().strip():
             self.add_groups()
         if self.selected():
             self.store_state()
@@ -937,16 +1115,20 @@ class Window(QWidget):
                 self.limit.value() if self.limited.isChecked() else 0,
                 deepseek=self.recognition.currentData(),
                 today_only=self.today.isChecked(),
+                download_photos=self.download_photos.isChecked(),
             )
             self.launch(job)
 
     def busy(self, value):
         self.history_list.setEnabled(not value)
         self.exports_list.setEnabled(not value)
-        for w in [self.editor, self.browse, self.detect, self.snapshot, self.key_settings,
-                  self.order_preview, self.all_pages, self.today, self.limited, self.recognition]:
+        for control in self.online_controls:
+            control.setEnabled(not value and self.crm_query is None)
+        for w in [self.source_mode, self.editor, self.browse,
+                  self.detect, self.snapshot, self.key_settings,
+                  self.download_photos, self.order_preview, self.all_pages, self.today, self.limited, self.recognition]:
             w.setEnabled(not value)
-        self.all_button.setEnabled(not value and bool(self.entries))
+        self.all_button.setEnabled(not value and bool(self.entries) and not self.crm_search.text().strip())
         self.limit.setEnabled(not value and self.limited.isChecked())
         for entry in self.entries.values():
             entry.check.setEnabled(not value)
@@ -999,11 +1181,13 @@ class Window(QWidget):
                 self.set_detail("只读取当前一屏，请保持微信在前台。")
             else:
                 self.set_detail("请在手机上打开微信，选好群聊后开始导出。")
-        elif event == "confirm_chat":
-            self.confirm_chat(name)
+        elif event in ("confirm_chat", "open_chat"):
+            self.confirm_chat(name, manual=event == "open_chat")
         elif event in ("cancelled", "upload"):
             self.status.setText(text)
             self.set_detail("仅在确认后上传预览图，不会自动提交其他屏幕。")
+        elif event == "photo":
+            self.status.setText(text)
         elif event == "progress_day":
             self.set_detail(text)
         elif event == "no_today":
@@ -1102,6 +1286,10 @@ class Window(QWidget):
         if self.worker:
             self.quit_after = True
             self.request_stop()
+            event.ignore()
+            return
+        if self.crm_query is not None:
+            self.quit_after = True
             event.ignore()
             return
         self.store_state()

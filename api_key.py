@@ -1,4 +1,4 @@
-"""Store the WASU key in a private user-owned file, outside the project."""
+"""Private per-service credential files, outside the project."""
 
 import os
 import re
@@ -105,7 +105,7 @@ def _directory(create=False) -> bool:
             _protect_windows(folder, folder=True)
         _check_windows(folder)
     elif info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise RuntimeError("华数密钥目录应归当前用户所有，权限应为 700。")
+        raise RuntimeError("密钥目录应归当前用户所有，权限应为 700。")
     return True
 
 
@@ -113,33 +113,45 @@ def _reparse(info):
     return _WINDOWS and bool(info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def _check_file(info, fd=None):
+def _check_file(path, info, fd=None):
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or _reparse(info):
         raise RuntimeError("密钥文件必须是独立的普通文件。")
     if _WINDOWS:
-        _check_windows(KEY_FILE, fd)
+        _check_windows(path, fd)
     elif info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise RuntimeError("华数密钥文件应归当前用户所有，权限应为 600。")
+        raise RuntimeError("密钥文件应归当前用户所有，权限应为 600。")
 
 
-def has_saved_key() -> bool:
+def _path(crm):
+    return KEY_FILE.with_name("crm.key") if crm else KEY_FILE
+
+
+def has_saved_key(*, crm=False) -> bool:
+    path = _path(crm)
     if not _directory():
         return False
     try:
-        _check_file(KEY_FILE.lstat())
+        _check_file(path, path.lstat())
     except FileNotFoundError:
         return False
     return True
 
 
+def read_credential(*, crm=False) -> bytes:
+    if not has_saved_key(crm=crm):
+        return b""
+    path = _path(crm)
+    flags = os.O_BINARY if _WINDOWS else os.O_NOFOLLOW
+    fd = os.open(path, os.O_RDONLY | flags)
+    with os.fdopen(fd, "rb") as file:
+        _check_file(path, os.fstat(fd), fd)
+        return file.read(8256 if crm else 514)
+
+
 def configured_key() -> str:
     if not has_saved_key():
         return environment_key()
-    flags = os.O_BINARY if _WINDOWS else os.O_NOFOLLOW
-    fd = os.open(KEY_FILE, os.O_RDONLY | flags)
-    with os.fdopen(fd, "rb") as file:
-        _check_file(os.fstat(fd), fd)
-        raw = file.read(514)
+    raw = read_credential()
     try:
         return validate_key(raw.decode("ascii"))
     except ValueError:
@@ -147,11 +159,15 @@ def configured_key() -> str:
 
 
 def save_key(key: str) -> None:
-    key = validate_key(key)
+    write_credential(validate_key(key).encode("ascii"))
+
+
+def write_credential(data: bytes, *, crm=False) -> None:
+    path = _path(crm)
     _directory(create=True)
-    if KEY_FILE.exists() or KEY_FILE.is_symlink():
-        _check_file(KEY_FILE.lstat())
-    fd, name = tempfile.mkstemp(dir=KEY_FILE.parent)
+    if path.exists() or path.is_symlink():
+        _check_file(path, path.lstat())
+    fd, name = tempfile.mkstemp(dir=path.parent)
     staged = Path(name)
     try:
         with os.fdopen(fd, "wb") as tmp:
@@ -160,16 +176,16 @@ def save_key(key: str) -> None:
                 _check_windows(staged, fd)
             else:
                 os.fchmod(fd, 0o600)
-            tmp.write(key.encode("ascii"))
+            tmp.write(data)
             tmp.flush()
             os.fsync(fd)
         # Windows requires the temporary handle to be closed before renaming.
-        staged.replace(KEY_FILE)
-        _check_file(KEY_FILE.lstat())
+        staged.replace(path)
+        _check_file(path, path.lstat())
     finally:
         staged.unlink(missing_ok=True)
 
 
-def clear_key() -> None:
+def clear_key(*, crm=False) -> None:
     if _directory():
-        KEY_FILE.unlink(missing_ok=True)
+        _path(crm).unlink(missing_ok=True)

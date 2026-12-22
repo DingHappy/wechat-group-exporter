@@ -151,6 +151,34 @@ def main():
             dialog.form.controls["requester_name"].setText("核对后昵称")
             dialog.form.save.click()
             dialog.cards[1].confirm.click()
+            from work_orders.followup_ui import FollowupDialog
+            from work_orders.followup import Day, Record
+            assert not dialog.followup.isHidden() and dialog.followup.isEnabled()
+            preview = FollowupDialog(dialog)
+            demo = Record(1, 2, "示例", 1, "原备注", (), "request")
+            preview.display_day(Day("示例群", "2025-01-01", 1, 2, "示例", (demo,)))
+            assert preview.commit.isEnabled() and preview.original.toPlainText() == "原备注"
+            assert len(preview.cards) == 1 and "确认上门时间" in preview.cards[0].entry.note
+            assert preview.cards[0].selection().target is None
+            preview.cards[0].target.setCurrentIndex(1)
+            assert preview.cards[0].selection().target == demo
+            assert preview.commit.text() == "确认提交 1 条"
+            preview.reject()
+            from work_orders import health_sync, vitals
+            value = dict(vitals.reading(110, 70, heart_rate=75),
+                         measured_at="2025-01-01T01:30:00Z")
+            dialog.review.save_vital(None, 1, value)
+            dialog.review.confirm_vital(0)
+            at = "2025-01-01T09:30:00.000+08:00"
+            preview = FollowupDialog(dialog)
+            preview.display_day(Day("示例群", "2025-01-01", 1, 2, "示例", (), (at,)))
+            assert preview.commit.isEnabled() and len(preview.cards) == 2
+            measurement = preview.cards[1].entry
+            assert measurement.vital == health_sync.Reading(at, 110, 70, None)
+            assert "心率 75" in measurement.note
+            assert "heart_rate_bpm" not in measurement.vital.payload(1, 2)
+            assert "新增血压表记录 1 条" in preview.status.text()
+            preview.reject()
             dialog.reject()
             again = OrderDialog(None, path)
             assert again.review.order(1)["title"] == "确认上门时间"
@@ -158,6 +186,21 @@ def main():
             assert again.review.data["messages"][0]["sender"] == "测试昵称"
             assert again.review.order(1)["preview_status"] == "已确认"
             again.reject()
+            # Exercise time-based de-duplication in the installed bundle without any network.
+            from work_orders import followup_batch
+            from work_orders.review_store import Review
+            menu = "1月1日\n青菜\n主食：米饭\n辅食：玉米"
+            rows = intake.normalize([dict(text=menu, sender="示例", time=t)
+                                     for t in ("上午9:15", "下午5:35")])
+            source = Review.create(path / "demo", intake.local_preview("示例群", rows))
+            source.confirm(1)
+            source.confirm(2)
+            day = Day("示例群", "2025-01-01", 1, 2, "示例", ())
+            a, b = followup_batch.entries(source, day)
+            assert a.menu_key != b.menu_key and "09:15" in a.note and "17:35" in b.note
+            saved = Record(2, 2, "示例", 1, a.note, (), a.menu_key)
+            one, two = followup_batch.entries(source, Day("示例群", day.date, 1, 2, "示例", (saved,)))
+            assert one.blocked and not two.blocked and not two.review_id
             host = Window(path / "window.json")
             host.setAttribute(Qt.WA_DontShowOnScreen)
             host.set_path(str(path))

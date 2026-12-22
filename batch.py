@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from capture import add_page, collect
+from capture import AlignmentError, add_page, collect
 
 
 @dataclass(frozen=True)
@@ -20,6 +20,7 @@ class Job:
     current_only: bool = False
     deepseek: bool = False
     today_only: bool = False
+    download_photos: bool = False
 
 
 def split_names(text):
@@ -111,8 +112,16 @@ def _transcribe_group(group, pages, temp, stop, tell, approve):
     return BatchTranscript(preview, results) if results else None, warning
 
 
+def _photo_summary(report):
+    if "photos" not in report:
+        return ""
+    return f" · 聊天图片 {report['photos']} 张，尝试 {report['attempts']} 张"
+
+
 def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_group=None):
     """Emit (event, group name, detail) to the UI, without logging chat text."""
+    if job.download_photos:
+        from chat_photos import PhotoCollector
     if writer is None:
         from report import write_report
 
@@ -165,9 +174,20 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
         pages = []
         with tempfile.TemporaryDirectory(dir=folder, prefix=".pages-") as scratch:
             add_page(image, 0, Path(scratch), pages)
+            if job.download_photos:
+                photos = PhotoCollector(phone, Path(scratch), lambda msg: emit("photo", "", msg))
+                try:
+                    photos.visit(image)
+                except InterruptedError:
+                    raise
+                except (RuntimeError, OSError) as exc:
+                    reason += "。图片下载中断，已保留当前屏截图。"
+                    emit("fallback", group, explain(exc))
+                options["photos"] = photos
             report = writer(folder, group, pages, reason, lambda _: None, **options)
         emit("folder", "", str(folder))
-        emit("snapshot", "", f"共 {report['rows']} 条记录，其中 {report['texts']} 条文字消息")
+        emit("snapshot", "", f"共 {report['rows']} 条记录，其中 {report['texts']} 条文字消息"
+             + _photo_summary(report))
         return report
     folder = new_batch(job.destination)
     emit("folder", "", str(folder))
@@ -187,18 +207,27 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
             temp = Path(tempfile.mkdtemp(dir=None if job.today_only else folder, prefix=".pages-"))
             try:
                 window = DayFilter(reader) if job.today_only else None
+                capture_options = {}
+                if job.download_photos:
+                    capture_options["photos"] = PhotoCollector(phone, temp, tell)
+                if window:
+                    tell("正在向前查找当日首条时间标记")
+                    capture_options["day_filter"] = window
+                reanchor = None
                 try:
-                    if window:
-                        tell("正在向前查找当日首条时间标记")
-                        reason = collect(phone, group, 0, temp, pages, stop, tell, day_filter=window)
-                    else:
-                        reason = collect(phone, group, job.limit, temp, pages, stop, tell)
+                    reason = collect(phone, group, 0 if window else job.limit, temp, pages,
+                                     stop, tell, **capture_options)
                 except Exception as exc:
                     if not pages:
                         raise
                     part = True
                     problem = explain(exc)
                     reason = f"{problem.rstrip('。')}。已导出此前对齐的 {len(pages)} 屏。"
+                    if window and job.download_photos and isinstance(exc, AlignmentError):
+                        # Keep the last verified position before day masking.
+                        from PIL import Image
+                        with Image.open(pages[-1][0]) as last:
+                            reanchor = last.copy()
                 if window:
                     if not stop.is_set() and phone.local_date() != day:
                         raise RuntimeError("手机日期已改变，请重新导出当日记录。")
@@ -210,10 +239,21 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
                         else:
                             emit("empty", group, "未识别到当日消息，已跳过")
                         continue
+                    if job.download_photos and not stop.is_set() and (not part or reanchor is not None):
+                        try:
+                            capture_options["photos"].revisit(pages, window, reanchor=reanchor)
+                        except (RuntimeError, OSError) as exc:
+                            part = True
+                            problem = explain(exc)
+                            reason += f"补存图片中断，已保留消息截图。{problem}"
+                        if not stop.is_set() and phone.local_date() != day:
+                            raise RuntimeError("手机日期已改变，请重新导出当日记录。")
                     reason = f"仅当日（{day}），从首个可辨认的当日时间标记开始。{reason}"
                 tell(f"正在整理 {len(pages)} 屏")
                 result_folder.mkdir(mode=0o700)
                 options = {}
+                if job.download_photos:
+                    options["photos"] = capture_options["photos"]
                 if job.deepseek and not stop.is_set():
                     transcript, warning = _transcribe_group(
                         group, pages, temp, stop, tell, approve_group
@@ -244,7 +284,7 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
             if part:
                 emit("partial", group, f"{len(pages)} 屏 · {problem}")
             else:
-                emit("saved", group, f"{len(pages)} 屏 · {report['rows']} 条")
+                emit("saved", group, f"{len(pages)} 屏 · {report['rows']} 条" + _photo_summary(report))
         except InterruptedError:
             emit("stopped", group, "已停止")
         except Exception as exc:
