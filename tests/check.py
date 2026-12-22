@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw, ImageFont
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from batch import Job, run_job, split_names
 from capture import offset
-from local_ocr import WindowsOCR
+from local_ocr import LocalOCR, TEST_FONT
 from main import application
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
@@ -21,8 +21,8 @@ def make_frames(name):
     screens = []
     canvas = Image.new("RGB", (1156, 3960), "#ededed")
     draw = ImageDraw.Draw(canvas)
-    small = ImageFont.truetype("msyh.ttc", 34)
-    normal = ImageFont.truetype("msyh.ttc", 48)
+    small = ImageFont.truetype(TEST_FONT, 34)
+    normal = ImageFont.truetype(TEST_FONT, 48)
     for i in range(15):
         y = 120 + i * 216 + (i // 5) * 137
         if i % 5 == 0:
@@ -81,7 +81,7 @@ def run():
     assert offset(frames[2], frames[1]) == 845
     assert offset(frames[0], frames[0]) == 0
     assert offset(Image.new("RGB", (1156, 2510), "#ededed"), frames[0]) is None
-    with WindowsOCR() as o:
+    with LocalOCR() as o:
         assert name in str(o.lines(frames[0].crop((115, 130, 1060, 280))))
         if (Path(__file__).resolve().parents[1] / "phone.py").is_file():
             from phone import Phone

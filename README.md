@@ -1,16 +1,71 @@
 # 微信群聊导出助手
 
-在 Windows 上勾选多个微信群，通过 USB 连接安卓手机，按顺序将聊天页面整理成 Excel、Markdown 和可核对的消息截图。群名和正文由本机 OCR 识别。
+用 Mac 或 Windows 电脑通过 USB 连接一台已授权的安卓手机，从微信可见页面导出 Excel、Markdown 和对照截图。默认使用本地 OCR。
 
-**适配范围**　当前按 **1156 × 2510** 竖屏、微信浅色模式、默认聊天背景和默认字号开发。首次使用建议选一个群、最近 2 屏，先核对发言人、顺序和文字。
+## macOS 快速开始
+
+如果已有打包版本，直接打开 `dist/WeChatGroupExporter.app`。本机打包使用 Apple Silicon，应用仍需 ADB。支持从 PATH、Homebrew、`~/Library/Android/sdk/platform-tools`、ANDROID_HOME 和 ANDROID_SDK_ROOT 查找 ADB。
+
+1. 用数据线连接安卓手机，解锁并允许 USB 调试。打开要测试的微信群，保持亮屏，收起键盘。使用浅色模式、默认聊天背景和默认字号。
+2. 点「检测连接」，再点「仅导出当前屏」。不需要添加群名、装输入法或更换默认输入法。这个入口只读取一屏，不点击或翻页。它按标题中的群名、人数和工具栏检查页面。标题截断、联系人昵称以人数格式结尾等情况可能引起误判。
+3. 点「打开目录」核对文件。默认目录是 `~/WeChatGroupExports`。Mac 端图形界面的群名清单保存在本机应用设置中。请只处理有权导出的内容，避免将保存目录设为云同步文件夹。
+4. 批量导出选择「开始导出」，默认最近 2 屏。自动搜索需安装原项目的安卓输入助手，详见下文。批量流程会操作手机，可能使未读消息变为已读。
+
+### 配置华数 API Key
+
+1. 在「导出设置」右上方点「华数 API Key 设置」，粘贴从 [华数网关](https://token.wasu.cn/) 获取的独立密钥。配置时无需连接手机。
+2. 「测试连接」只向 `https://token.wasu.cn/v1/models` 查询是否列出 `deepseek-v4.1-flash`。此操作不提交聊天截图，不验证余额或实际读图效果。
+3. 点击「保存」将密钥明文写入当前用户的本地文件。Mac 路径为 `~/Library/Application Support/WeChatGroupExport/credentials/wasu.key`，目录权限为 700，文件权限为 600。Windows 路径为 `%LOCALAPPDATA%\WeChatGroupExport\credentials\wasu.key`，仅授权当前用户访问。密钥不会写入系统钥匙串。请勿共享这个文件或其备份。再次输入并保存即可替换，「清除」只删除这个应用的华数密钥。应用不会把密钥写入群名清单或导出文件。
+4. 打开手机微信群后点「DeepSeek 读屏…」。确认预览图后才会调用 `https://token.wasu.cn/v1/chat/completions`。预览页可输入仅使用一次的临时密钥，其优先级高于本地文件。没有保存密钥时可以通过环境变量 `WASU_API_KEY` 配置。不会读取或发送 DeepSeek 官方密钥。
+
+**付费和隐私**　每次确认只上传预览的单张聊天区截图，可能包含头像、昵称及聊天内容，按华数 API 用量计费。请只上传有权处理的内容，取消不会上传。结果中的所有行均需与同一张截图核对。批量导出和「仅导出当前屏」不调用云端服务。
+
+**适配范围**　以 1156 × 2510 为参考布局，其他竖屏按比例转换。已用 720 × 1600、1080 × 2400、1156 × 2510 和 1440 × 3200 的合成画面测试。不同系统栏、微信版本、字体、密度和背景仍可能造成漏识别或翻页失败。请勿将合成测试等同于真机验证。
+
+### 从源码启动和打包
+
+在 Apple Silicon Mac 上使用 Python 3.12 和 Android SDK Platform-Tools。首次安装和下载模型需要联网。macOS 端使用 Apple Vision 核对群标题，使用本地 PP-OCRv4 模型识别正文。
+
+```bash
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements-macos.txt
+.venv/bin/python prepare_model.py
+.venv/bin/python main.py
+```
+
+命令行默认只在本地读取一屏，退出码 0 表示识别到文字消息，2 表示已导出但没有识别到文字消息，1 表示失败。可用 `--output` 选择目标目录。
+
+```bash
+.venv/bin/python snapshot.py
+```
+
+只有明确传入 `--deepseek` 且已通过本地文件或 `WASU_API_KEY` 配置密钥时，命令行才会上传该屏聊天区。命令行没有图形预览，如需检查图片，使用图形界面。不要在命令参数里写密钥。
+
+以下自检只使用合成内容和模拟响应。打包命令会运行成品自检。生成的应用用于本机运行，未做发行公证。
+
+```bash
+.venv/bin/python main.py --self-test
+.venv/bin/python tests/check_nav.py
+.venv/bin/python tests/check.py --report
+.venv/bin/python tests/check_window.py
+.venv/bin/python tests/check_snapshot.py
+.venv/bin/python tests/check_deepseek.py
+.venv/bin/python tests/check_key_settings.py
+.venv/bin/python tests/check_key_file.py
+.venv/bin/python -m unittest discover -s tests -p 'test_*.py'
+.venv/bin/python main.py --test-order-preview
+./build-macos.sh
+```
 
 ![多群勾选与导出设置，示例使用虚构群名](docs/window.png)
 
-## 快速开始
+## Windows 快速开始
 
 准备 Windows 10 或 11 x64、Python 3.12 x64、Windows 简体中文 OCR 组件以及 [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools)。将 `adb.exe` 所在目录加入 PATH，或设置 `ANDROID_SDK_ROOT` 指向 SDK 根目录。
 
-在 PowerShell 中进入仓库目录，依次运行以下命令。
+测试包可以直接运行 `WeChatGroupExporter.exe`。在「导出设置」里打开「华数 API Key 设置」，输入自己的密钥即可测试连接、保存、更换和清除。打开本地历史不需要密钥或手机。Windows 版与 Mac 版的密钥分开保存在各自的电脑上。
+
+从源码启动时，在 PowerShell 中进入仓库目录，依次运行以下命令。
 
 ```powershell
 py -3.12 -m venv .venv
@@ -54,7 +109,7 @@ py -3.12 -m venv .venv
 - **翻页中断**　相邻屏幕通过重叠区域拼接。若重试后仍无法确认连续性，程序会保留已对齐的部分，并在结果中标记原因。重要记录请结合截图复核。
 - **本地数据**　群名、勾选状态和保存位置保存在 `%LOCALAPPDATA%\WeChatGroupExport\groups.json`。仅导出你有权处理的聊天。提交问题时请使用虚构示例，避免上传群聊截图或个人信息。
 
-## 本地测试
+## Windows 本地测试
 
 准备好模型后可在 Windows 上运行以下检查。测试使用合成聊天画面和模拟设备，不需要连接手机。
 
@@ -71,4 +126,10 @@ py -3.12 -m venv .venv
 
 本项目原创代码采用 [MIT 许可证](LICENSE)。本项目由社区独立开发，与微信官方无隶属关系。
 
-界面使用 [PySide6](https://pypi.org/project/PySide6-Essentials/)，截图识别使用 Windows OCR 和 [ONNX Runtime](https://onnxruntime.ai/)。中文识别模型来自 [RapidOCR 1.4.4](https://pypi.org/project/rapidocr-onnxruntime/1.4.4/) 中的 [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) PP-OCRv4。第三方软件、模型及构建工具各自遵循上游许可。
+界面使用 [PySide6](https://pypi.org/project/PySide6-Essentials/)，截图识别使用 Apple Vision 或 Windows OCR，以及 [ONNX Runtime](https://onnxruntime.ai/)。中文识别模型来自 [RapidOCR 1.4.4](https://pypi.org/project/rapidocr-onnxruntime/1.4.4/) 中的 [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) PP-OCRv4。第三方软件、模型及构建工具各自遵循上游许可。
+
+## 可选的工单预览
+
+点击右侧「工单预览」可以在没有连接手机的情况下导入聊天。首页左侧「识别历史」列出群名、时间、工单数量和待核实数量。点击一行在同一窗口打开详情，点击「返回」回到列表。详情中，左侧是聊天记录，右侧可以编辑、确认、撤销确认或删除工单。更改自动保存在本机，已确认工单修改后会重新变成待核实。不入库，不派单。
+
+选「识别新对话」可粘贴对话或导入聊天记录表。核对客户群名和正文中的个人信息后，点击「付费识别」。华数模型仅接收消息、时间和发言人代号。查看和核对历史不会再次请求模型。未保存密钥时也可通过环境变量 `WASU_API_KEY` 配置工单识别。详见[工单核对与本地存储说明](work_orders/README.md)。

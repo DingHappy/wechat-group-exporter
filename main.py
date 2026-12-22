@@ -1,10 +1,10 @@
-"""Windows launcher for the group export assistant."""
+"""Desktop launcher for the group export assistant."""
 
 import sys
 from pathlib import Path
 
 from design import STYLES, symbol
-from PySide6.QtCore import QLockFile, QStandardPaths, Qt
+from PySide6.QtCore import QLockFile, QStandardPaths, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication, QMessageBox
 from ui import Window
@@ -17,7 +17,7 @@ def offline_test(app):
     from tempfile import TemporaryDirectory
 
     from capture import add_page
-    from local_ocr import WindowsOCR
+    from local_ocr import LocalOCR, TEST_FONT
     from phone import Phone
     from PIL import Image, ImageDraw, ImageFont
     from report import write_report
@@ -35,13 +35,13 @@ def offline_test(app):
         window.close()
         picture = Image.new("RGB", (1156, 2510), "#ededed")
         brush = ImageDraw.Draw(picture)
-        font = ImageFont.truetype("msyh.ttc", 48)
+        font = ImageFont.truetype(TEST_FONT, 48)
         brush.text((315, 170), group + "(16)", fill="black", font=font)
         brush.rectangle((34, 460, 149, 575), fill="#223344")
-        brush.text((190, 460), "测试", font=ImageFont.truetype("msyh.ttc", 34), fill="#868686")
+        brush.text((190, 460), "测试", font=ImageFont.truetype(TEST_FONT, 34), fill="#868686")
         brush.rounded_rectangle((181, 516, 700, 633), 10, fill="white")
         brush.text((221, 542), "消息导出测试", font=font, fill="#161616")
-        with WindowsOCR() as reader:
+        with LocalOCR() as reader:
             phone = Phone("", reader.lines, threading.Event())
             assert phone.verify_title(picture, group)
         pages = []
@@ -54,12 +54,53 @@ def offline_test(app):
     return 0
 
 
+def key_settings_test(app):
+    """Exercise the actual bundled UI and private file without network or user data."""
+    import secrets
+    from tempfile import TemporaryDirectory
+
+    import api_key
+    from ui import KeyDialog
+
+    previous = api_key.KEY_FILE
+    try:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api_key.KEY_FILE = root / "credentials" / "sample.key"
+            settings = root / "groups.json"
+            host = Window(settings)
+            host.setAttribute(Qt.WA_DontShowOnScreen)
+            host.show()
+            app.processEvents()
+            assert host.key_settings.isVisible()
+            for _ in range(2):
+                value = secrets.token_hex(24)
+                dlg = KeyDialog(host)
+                assert not dlg.secret.text()
+                dlg.secret.setText(value)
+                dlg.save.click()
+                assert dlg.result() == dlg.DialogCode.Accepted, dlg.note.text()
+                assert not dlg.secret.text()
+                assert api_key.configured_key() == value
+                assert value not in settings.read_text(encoding="utf-8")
+            again = KeyDialog(host)
+            assert again.saved and again.check.isEnabled() and not again.secret.text()
+            again.reject()
+            api_key.clear_key()
+            assert not api_key.has_saved_key()
+            host.close()
+    finally:
+        api_key.KEY_FILE = previous
+    return 0
+
+
 def application():
     app = QApplication(sys.argv)
     app.setApplicationName("WeChatGroupExport")
     app.setApplicationDisplayName("微信群聊导出助手")
     app.setStyle("Fusion")
-    app.setFont(QFont("Microsoft YaHei UI", 10))
+    if sys.platform == "win32":
+        app.setFont(QFont("Microsoft YaHei UI", 10))
     palette = app.style().standardPalette()
     palette.setColor(QPalette.Highlight, QColor("#008367"))
     palette.setColor(QPalette.HighlightedText, QColor("white"))
@@ -76,6 +117,60 @@ def main():
         raise FileNotFoundError("缺少中文识别模型，请在项目目录运行 python prepare_model.py 。")
     if sys.argv[1:] == ["--self-test"]:
         return offline_test(app)
+    if sys.argv[1:] == ["--test-key-settings"]:
+        return key_settings_test(app)
+    if sys.argv[1:] == ["--test-order-preview"]:
+        from ui import OrderDialog
+        from tempfile import TemporaryDirectory
+        from openpyxl import Workbook
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            book = Workbook()
+            book.active["A1"] = "示例群 · 聊天记录"
+            book.active["E3"] = "消息内容"
+            book.active["A4"] = 1
+            book.active["E4"] = "需要上门服务"
+            book.save(path / "聊天记录.xlsx")
+            book.close()
+            dialog = OrderDialog(None, path, path)
+            assert dialog.group.text() == "示例群" and dialog.generate.isEnabled()
+            dialog.unsaved = {
+                "mode": "preview_only", "customer_name": "示例群", "summary": "需要上门服务",
+                "messages": dialog.imported,
+                "orders": [dict(index=1, customer_name="示例群", title="上门", category="服务",
+                                service_type="上门服务", time_mention="", work_description="上门",
+                                follow_up="", source_ids=[1], context_ids=[], preview_status="待核实")],
+            }
+            dialog.save_result()
+            assert dialog.output and not (dialog.output / "工单预览.html").exists()
+            dialog.cards[1].edit.click()
+            dialog.form.controls["title"].setText("确认上门时间")
+            dialog.form.save.click()
+            dialog.cards[1].confirm.click()
+            dialog.reject()
+            again = OrderDialog(None, path)
+            assert again.review.order(1)["title"] == "确认上门时间"
+            assert again.review.order(1)["preview_status"] == "已确认"
+            again.reject()
+            host = Window(path / "window.json")
+            host.setAttribute(Qt.WA_DontShowOnScreen)
+            host.set_path(str(path))
+            host.show()
+            host.history_tab.click()
+            app.processEvents()
+            assert host.history_list.isVisible() and len(host.history_list.items) == 1
+            tile = host.history_list.items[0]
+            assert tile.height() >= 70 and tile.isEnabled()
+            tile.click()
+            app.processEvents()
+            assert host.order_page is not None and host.order_page.window() == host
+            assert host.order_page.review_page.isVisible() and not host.home.isVisible()
+            assert host.order_page.review.order(1)["preview_status"] == "已确认"
+            host.order_page.back.click()
+            app.processEvents()
+            assert host.home.isVisible() and host.history_list.isVisible()
+            host.close()
+        return 0
     settings_dir = Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))
     settings_dir.mkdir(parents=True, exist_ok=True)
     lock = QLockFile(str(settings_dir / "instance.lock"))
@@ -95,6 +190,10 @@ def main():
     area = window.screen().availableGeometry()
     window.resize(min(window.width(), area.width() - 20), min(window.height(), area.height() - 50))
     window.show()
+    if sys.platform in ("darwin", "win32") and "--api-key-settings" in sys.argv:
+        QTimer.singleShot(0, window.configure_key)
+    if "--order-preview" in sys.argv:
+        QTimer.singleShot(0, window.preview_orders)
     return app.exec()
 
 
@@ -102,7 +201,7 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as exc:
-        if sys.argv[1:] == ["--self-test"]:
+        if sys.argv[1:] in (["--self-test"], ["--test-order-preview"], ["--test-key-settings"]):
             import traceback
 
             if sys.stderr:
@@ -112,7 +211,8 @@ if __name__ == "__main__":
                     traceback.format_exc(), encoding="utf-8"
                 )
             sys.exit(1)
-        import ctypes
-
-        ctypes.windll.user32.MessageBoxW(0, str(exc), "群聊导出助手启动失败", 16)
+        if QApplication.instance():
+            QMessageBox.critical(None, "群聊导出助手启动失败", str(exc))
+        else:
+            print(str(exc), file=sys.stderr)
         sys.exit(1)

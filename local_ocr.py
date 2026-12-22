@@ -1,10 +1,11 @@
-"""Read the WeChat title and search results using Windows' local Chinese OCR."""
+"""Read the WeChat title and search results using local system OCR."""
 
 import base64
 import json
 import os
 import queue
 import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -88,3 +89,51 @@ class WindowsOCR:
             for row in lines
             if row
         ]
+
+
+class MacOCR:
+    """Use Apple Vision in memory. Vision uses normalized bottom-left coordinates."""
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        pass
+
+    def lines(self, img):
+        import io
+
+        import objc
+        import Vision
+        from Foundation import NSData, NSDictionary
+
+        with objc.autorelease_pool():
+            data = io.BytesIO()
+            img.save(data, format="PNG", compress_level=1)
+            request = Vision.VNRecognizeTextRequest.alloc().init()
+            request.setRecognitionLevel_(Vision.VNRequestTextRecognitionLevelAccurate)
+            request.setRecognitionLanguages_(["zh-Hans", "en-US"])
+            request.setUsesLanguageCorrection_(False)
+            handler = Vision.VNImageRequestHandler.alloc().initWithData_options_(
+                NSData.dataWithData_(data.getvalue()), NSDictionary.dictionary()
+            )
+            ok, error = handler.performRequests_error_([request], None)
+            if not ok:
+                raise RuntimeError(f"macOS 文字识别失败 ({error.code() if error else "Vision unavailable"})")
+            rows = []
+            for result in request.results():
+                candidates = result.topCandidates_(1)
+                if not candidates:
+                    continue
+                text = str(candidates[0].string()).strip()
+                (x, y), (w, h) = result.boundingBox()
+                if text:
+                    rows.append((
+                        text, round(x * img.width), round((1 - y - h) * img.height),
+                        round((x + w) * img.width), round((1 - y) * img.height),
+                    ))
+            return sorted(rows, key=lambda row: (row[2], row[1]))
+
+
+LocalOCR = MacOCR if sys.platform == "darwin" else WindowsOCR
+TEST_FONT = "/System/Library/Fonts/STHeiti Medium.ttc" if sys.platform == "darwin" else "msyh.ttc"

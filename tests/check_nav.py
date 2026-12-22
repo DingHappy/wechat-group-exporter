@@ -4,7 +4,7 @@ import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from local_ocr import WindowsOCR
+from local_ocr import LocalOCR, TEST_FONT
 from phone import CHAT, MAIN, SEARCH, Phone, _results
 from PIL import Image, ImageDraw, ImageFont
 
@@ -49,7 +49,7 @@ class Simulator(Phone):
         if args == ("exec-out", "screencap", "-p"):
             im = Image.new("RGB", (1156, 2510), "#ededed")
             d = ImageDraw.Draw(im)
-            font = ImageFont.truetype("msyh.ttc", 49)
+            font = ImageFont.truetype(TEST_FONT, 49)
             if self.activity == MAIN:
                 d.text((495, 175), "微信(3)", font=font, fill="#171717")
             elif self.activity == CHAT:
@@ -66,7 +66,7 @@ class Simulator(Phone):
                 )
                 if self.search:
                     d.text(
-                        (48, 372), "群聊", font=ImageFont.truetype("msyh.ttc", 38), fill="#555555"
+                        (48, 372), "群聊", font=ImageFont.truetype(TEST_FONT, 38), fill="#555555"
                     )
                     d.text((209, 510), self.group + "(16)", font=font, fill="#111111")
             buf = io.BytesIO()
@@ -89,7 +89,7 @@ class Simulator(Phone):
         return b""
 
 
-with WindowsOCR() as ocr:
+with LocalOCR() as ocr:
     sim = Simulator(ocr)
     for group in sim.names:
         im = sim.open_group(group)

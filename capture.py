@@ -27,9 +27,38 @@ def signatures(array):
     return positions
 
 
+def _rescaled_offset(first, second):
+    """Match overlapping rows after resampling has changed individual pixels."""
+    def profile(page):
+        stripe = page[:, 165:965:2, 0].astype(np.float32) - 237
+        # Horizontal pooling preserves the vertical displacement in reference pixels.
+        rows = stripe.reshape(HEIGHT, 25, -1).mean(axis=2)
+        energy = np.r_[0, np.square(rows).sum(axis=1).cumsum(dtype=np.float64)]
+        return rows, energy
+
+    a, aa = profile(first)
+    b, bb = profile(second)
+    shifts = np.arange(1 - HEIGHT, HEIGHT)
+    dots = sum(np.correlate(x, y, mode="full") for x, y in zip(a.T, b.T))
+    start_a = np.maximum(0, shifts)
+    start_b = start_a - shifts
+    energy_a = aa[HEIGHT - start_b] - aa[start_a]
+    energy_b = bb[HEIGHT - start_a] - bb[start_b]
+    score = 2 * dots / np.maximum(1, energy_a + energy_b)
+    score[(HEIGHT - abs(shifts) < 235) | (np.minimum(energy_a, energy_b) < 2e5)] = 0
+    best = score.argmax()
+    # Reject weak matches and repeated runs with another plausible alignment.
+    alternative = score[abs(shifts - shifts[best]) > 3].max()
+    if score[best] >= 0.98 and score[best] - alternative > 0.012:
+        return int(shifts[best])
+    return None
+
+
 def offset(older, newer):
     """Positive displacement toward history, negative past the last anchor."""
     first, second = pixels(older), pixels(newer)
+    if older.info.get("rescaled") or newer.info.get("rescaled"):
+        return _rescaled_offset(first, second)
     left, right = signatures(first), signatures(second)
     votes = Counter(
         i - j

@@ -1,14 +1,19 @@
 import json
+import sys
 import threading
 from pathlib import Path
 
+import api_key
+
 from batch import Job, adb_location, explain, run_job, split_names
 from design import symbol
+from work_orders.panel import HistoryList, OrderDialog
 from PySide6.QtCore import QSize, QStandardPaths, Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtGui import QDesktopServices, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -22,6 +27,7 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
+    QStackedWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -69,25 +75,224 @@ def rule(layout):
     layout.addWidget(divider)
 
 
+class ModelCheck(QThread):
+    def __init__(self, key):
+        super().__init__()
+        self.key = key
+        self.result = ""
+
+    def run(self):
+        try:
+            from deepseek_vision import check_model
+
+            check_model(self.key)
+            self.result = "连接成功，华数模型列表包含 DeepSeek V4.1 Flash。"
+        except (RuntimeError, ValueError) as exc:
+            self.result = str(exc)
+        except Exception:
+            self.result = "模型检查失败，请稍后再试。"
+        finally:
+            self.key = ""
+
+
+class KeyDialog(QDialog):
+    """Manage a single WASU key without rendering previously stored values."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setWindowTitle("华数 API Key 设置")
+        self.setFixedWidth(490)
+        self.worker = None
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 22)
+        layout.setSpacing(14)
+        layout.addWidget(label("DeepSeek V4.1 Flash", "section"))
+        layout.addWidget(label("华数网关   ·   https://token.wasu.cn/v1"))
+        self.status = label("", "key")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.secret = QLineEdit()
+        self.secret.setEchoMode(QLineEdit.Password)
+        self.secret.setPlaceholderText("粘贴新的华数 API Key")
+        self.secret.setAccessibleName("华数 API Key")
+        layout.addWidget(self.secret)
+        self.note = label("", "tip")
+        self.note.setWordWrap(True)
+        layout.addWidget(self.note)
+        actions = row(layout)
+        self.remove = button("清除", self.remove_saved)
+        self.check = button("测试连接", self.check_connection, "soft")
+        self.cancel = button("取消", self.reject)
+        self.save = button("保存", self.save_key, "primary")
+        for control in (self.remove, self.check, self.cancel, self.save):
+            control.setAutoDefault(False)
+            actions.addWidget(control)
+        actions.insertStretch(2)
+        self.secret.textChanged.connect(self.key_changed)
+        self.refresh()
+
+    def refresh(self):
+        self.note.setText("密钥以明文保存在本机，仅当前用户可读写。测试连接只向华数查询模型列表，不上传聊天截图。")
+        try:
+            self.saved = api_key.has_saved_key()
+            state = ("已保存在本机（明文）" if self.saved else
+                     "使用 WASU_API_KEY 环境变量" if api_key.environment_key() else "尚未配置")
+        except Exception:
+            self.saved = False
+            state = "暂时无法读取本地配置文件"
+        self.status.setText("华数 API Key   ·   " + state)
+        self.update_actions()
+
+    def key_changed(self):
+        self.note.setText("保存会以明文替换本机华数密钥。测试连接仅查询模型列表，不会上传截图。")
+        self.update_actions()
+
+    def update_actions(self):
+        typed = bool(self.secret.text().strip())
+        idle = self.worker is None
+        self.secret.setEnabled(idle)
+        self.remove.setEnabled(idle and self.saved)
+        self.save.setEnabled(idle and typed)
+        self.cancel.setEnabled(idle)
+        self.check.setEnabled(idle and bool(typed or self.saved or api_key.environment_key()))
+
+    def save_key(self):
+        try:
+            api_key.save_key(self.secret.text())
+        except (ValueError, RuntimeError) as exc:
+            self.note.setText(str(exc))
+        except Exception:
+            self.note.setText("无法保存到本地配置文件，请检查访问权限。")
+        else:
+            self.secret.clear()
+            self.accept()
+
+    def remove_saved(self):
+        if QMessageBox.question(
+            self, "清除华数密钥", "从本机清除此应用保存的华数 API Key？环境变量保留。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        ) != QMessageBox.Yes:
+            return
+        try:
+            api_key.clear_key()
+        except Exception:
+            self.note.setText("无法清除密钥，请检查本地配置文件访问权限。")
+        else:
+            self.secret.clear()
+            self.refresh()
+            self.note.setText("已清除本地配置文件中的华数 API Key。")
+
+    def check_connection(self):
+        try:
+            key = self.secret.text().strip() or api_key.configured_key()
+            self.worker = ModelCheck(api_key.validate_key(key))
+        except (RuntimeError, ValueError) as exc:
+            self.note.setText(str(exc))
+            return
+        except Exception:
+            self.note.setText("无法读取密钥，请检查本地配置文件访问权限。")
+            return
+        self.update_actions()
+        self.note.setText("正在向华数查询模型列表…")
+        self.worker.finished.connect(self.checked)
+        self.worker.start()
+
+    def checked(self):
+        self.note.setText(self.worker.result)
+        self.worker.deleteLater()
+        self.worker = None
+        self.update_actions()
+
+    def reject(self):
+        if self.worker is None:
+            self.secret.clear()
+            super().reject()
+
+
+def confirm_image(parent, png):
+    """Preview the image before resolving the credential and uploading it."""
+    screen = QPixmap()
+    if not screen.loadFromData(png, "PNG"):
+        return ""
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("DeepSeek Flash · 单屏预览")
+    layout = QVBoxLayout(dialog)
+    layout.setContentsMargins(20, 20, 20, 20)
+    note = label("确认后会将下方图片上传至 token.wasu.cn，按 API 用量计费。"
+                 "图中可能包含头像、昵称和聊天内容。请确认你有权上传。", "tip")
+    note.setWordWrap(True)
+    note.setFixedWidth(430)
+    layout.addWidget(note)
+    preview = label("")
+    height = max(200, min(540, dialog.screen().availableGeometry().height() - 320))
+    preview.setPixmap(screen.scaledToHeight(height, Qt.SmoothTransformation))
+    preview.setAlignment(Qt.AlignCenter)
+    layout.addWidget(preview)
+    secret = QLineEdit()
+    secret.setEchoMode(QLineEdit.Password)
+    try:
+        source = ("本地配置文件" if api_key.has_saved_key() else
+                  "环境变量" if api_key.environment_key() else "")
+    except Exception:
+        source = ""
+    if source:
+        secret.setPlaceholderText(f"将使用{source}中的华数密钥，或输入临时密钥")
+    else:
+        secret.setPlaceholderText("请输入华数 API Key，仅本次使用")
+    layout.addWidget(secret)
+    actions = row(layout)
+    actions.addStretch()
+    cancel = button("取消", dialog.reject)
+    accept = button("上传此图并识别", dialog.accept, "primary")
+    accept.setAutoDefault(False)
+    cancel.setDefault(True)
+    actions.addWidget(cancel)
+    actions.addWidget(accept)
+    accept.setEnabled(bool(source))
+    secret.textChanged.connect(lambda text: accept.setEnabled(bool(source or text.strip())))
+    try:
+        if dialog.exec() != QDialog.Accepted:
+            return ""
+        key = secret.text().strip() or api_key.configured_key()
+        return api_key.validate_key(key)
+    except Exception:
+        QMessageBox.warning(parent, "无法读取华数密钥", "请检查 API Key 设置或输入临时密钥。")
+        return ""
+    finally:
+        secret.clear()
+        dialog.deleteLater()
+
+
 class Worker(QThread):
     event = Signal(str, str, str)
+    preview = Signal(object)
 
     def __init__(self, job):
         super().__init__()
         self.job = job
         self.stop = threading.Event()
+        self.decision = threading.Event()
+        self.key = ""
+
+    def approve_image(self, png):
+        self.preview.emit(png)
+        while not self.decision.wait(0.2):
+            if self.stop.is_set():
+                return ""
+        key, self.key = self.key, ""
+        return key
 
     def run(self):
         try:
-            from local_ocr import WindowsOCR
+            from local_ocr import LocalOCR
             from phone import Phone
 
-            with WindowsOCR() as reader:
+            with LocalOCR() as reader:
                 phone = Phone(adb_location(), reader.lines, self.stop)
                 if self.job is None:
                     self.event.emit("device", "", phone.connect())
                 else:
-                    run_job(self.job, phone, self.stop, self.event.emit)
+                    run_job(self.job, phone, self.stop, self.event.emit, approve_image=self.approve_image)
         except InterruptedError:
             self.event.emit("end", "", "已停止")
         except Exception as exc:
@@ -155,7 +360,14 @@ class Window(QWidget):
         self.messages = []
         self.quit_after = False
         self.state = self.load_state()
-        root = QVBoxLayout(self)
+        self.order_page = None
+        self.pages = QStackedWidget()
+        self.home = QWidget()
+        self.pages.addWidget(self.home)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(self.pages)
+        root = QVBoxLayout(self.home)
         root.setContentsMargins(24, 20, 24, 22)
         root.setSpacing(16)
         self.build_header(root)
@@ -170,6 +382,7 @@ class Window(QWidget):
         self.changed()
         self.hotkey = QShortcut(QKeySequence("Ctrl+Return"), self)
         self.hotkey.activated.connect(self.add_groups)
+        self.switch_list(bool(self.history_list.items and not self.entries), refresh=False)
 
     def load_state(self):
         try:
@@ -210,6 +423,12 @@ class Window(QWidget):
         line.addWidget(self.device)
         self.detect = button("检测连接", lambda: self.launch(None))
         line.addWidget(self.detect)
+        self.snapshot = button("仅导出当前屏", self.save_current, "soft")
+        self.snapshot.setToolTip("先在手机中打开目标群。只读取当前一屏，不切群、不翻页。")
+        line.addWidget(self.snapshot)
+        self.cloud = button("DeepSeek 读屏…", lambda: self.save_current(deepseek=True))
+        self.cloud.setToolTip("预览后可按次上传当前群聊截图至华数 token.wasu.cn，按 API 用量计费。")
+        line.addWidget(self.cloud)
 
     def build_groups(self, left):
         title = row(left)
@@ -225,11 +444,27 @@ class Window(QWidget):
         self.editor.setAccessibleName("要添加的微信群名，每行一个")
         left.addWidget(self.editor)
         tools = row(left)
-        tools.addWidget(label("Ctrl + Enter 快速添加"))
+        tools.addWidget(label("⌘ + Return 快速添加" if sys.platform == "darwin" else "Ctrl + Enter 快速添加"))
         tools.addStretch()
         self.add = button("添加到清单", self.add_groups, "soft", "add", "#0A7960")
         tools.addWidget(self.add)
         rule(left)
+        tabs = row(left, 6)
+        self.groups_tab = button("群聊清单", lambda: self.switch_list(False), "switch")
+        self.history_tab = button("识别历史", lambda: self.switch_list(True), "switch")
+        for tab in (self.groups_tab, self.history_tab):
+            tab.setCheckable(True)
+            tab.setStyleSheet("""
+                QPushButton { border: none; background: transparent; padding: 5px 13px;
+                              font-size: 14px; color: #526A6B; border-radius: 7px; }
+                QPushButton:hover { background: #F0F6F5; }
+                QPushButton:checked { background: #DFF4ED; color: #08745D; }
+            """)
+            tabs.addWidget(tab)
+        tabs.addStretch()
+        self.history_list = HistoryList()
+        self.history_list.requested.connect(self.open_batch)
+        left.addWidget(self.history_list, 1)
         self.scroller = QScrollArea()
         self.scroller.setWidgetResizable(True)
         self.scroller.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
@@ -245,10 +480,33 @@ class Window(QWidget):
         self.empty.setMinimumHeight(74)
         self.listbox.addWidget(self.empty)
         self.listbox.addStretch()
-        left.addWidget(label("按清单顺序逐群导出，群名与勾选状态保存在本机。"))
+        self.list_hint = label("按清单顺序逐群导出，群名与勾选状态保存在本机。")
+        self.list_hint.setWordWrap(True)
+        left.addWidget(self.list_hint)
+
+    def refresh_history(self):
+        count = self.history_list.refresh(self.path.text())
+        self.history_tab.setText(f"识别历史  {count}")
+
+    def switch_list(self, show_history, *, refresh=True):
+        if show_history and refresh:
+            self.refresh_history()
+        self.groups_tab.setChecked(not show_history)
+        self.history_tab.setChecked(show_history)
+        self.scroller.setVisible(not show_history)
+        self.history_list.setVisible(show_history)
+        self.all_button.setVisible(not show_history)
+        self.list_hint.setText("点击记录可核对本地工单，无需连接手机或再次付费。"
+                               if show_history else "按清单顺序逐群导出，群名与勾选状态保存在本机。")
+
 
     def build_options(self, right):
-        right.addWidget(label("导出设置", "section"))
+        heading = row(right)
+        heading.addWidget(label("导出设置", "section"))
+        heading.addStretch()
+        self.key_settings = button("华数 API Key 设置", self.configure_key, "link")
+        self.key_settings.setVisible(sys.platform in ("darwin", "win32"))
+        heading.addWidget(self.key_settings)
         right.addWidget(label("每个群的采集范围", "key"))
         self.all_pages = QRadioButton("全部可加载记录")
         self.limited = QRadioButton("最近")
@@ -264,7 +522,7 @@ class Window(QWidget):
         self.limit.setButtonSymbols(QSpinBox.NoButtons)
         self.limit.setAlignment(Qt.AlignCenter)
         self.limit.setToolTip("输入每群最多采集的屏数，或用上下键调整")
-        limit = self.state.get("limit", 0)
+        limit = self.state.get("limit", 2)
         if not isinstance(limit, int) or not 0 <= limit <= 99999:
             limit = 0
         self.limit.setValue(limit or 30)
@@ -275,7 +533,12 @@ class Window(QWidget):
         size.addWidget(label("屏", "key"))
         size.addStretch()
         rule(right)
-        right.addWidget(label("每群单独保存", "key"))
+        files = row(right)
+        files.addWidget(label("每群单独保存", "key"))
+        files.addStretch()
+        self.order_preview = button("工单预览…", self.preview_orders, "soft")
+        self.order_preview.setToolTip("查看历史识别记录，对照原话编辑和确认本地工单")
+        files.addWidget(self.order_preview)
         right.addWidget(label("Excel 表格  /  Markdown 文档  /  对照截图", "normal"))
         rule(right)
         folder = row(right, 3)
@@ -288,12 +551,14 @@ class Window(QWidget):
         default = (
             Path(QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)) / "微信群聊导出"
         )
+        if sys.platform == "darwin":
+            default = Path.home() / "WeChatGroupExports"
         saved_dir = self.state.get("destination")
         self.set_path(saved_dir if isinstance(saved_dir, str) and saved_dir else str(default))
         right.addWidget(self.path)
         right.addStretch()
         tip = label(
-            "连接安卓手机，解锁并打开微信。采集期间请保持亮屏，避免切换页面。当前适配 1156 × 2510 浅色聊天界面。",
+            "请使用竖屏、浅色模式和默认字号。先在手机上打开群聊，点击「仅导出当前屏」核对识别效果，无需添加群名。",
             "tip",
         )
         tip.setWordWrap(True)
@@ -328,6 +593,7 @@ class Window(QWidget):
         self.path.setCursorPosition(len(str(path)))
         self.path.setToolTip(str(path))
         self.batch_folder = None
+        self.refresh_history()
 
     def choose(self):
         chosen = QFileDialog.getExistingDirectory(self, "选择保存位置", self.path.text())
@@ -340,7 +606,7 @@ class Window(QWidget):
         try:
             destination.mkdir(parents=True, exist_ok=True)
             if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(destination))):
-                raise OSError("请在资源管理器中打开保存目录。")
+                raise OSError("请手动打开保存目录。")
         except OSError as exc:
             QMessageBox.warning(self, "无法打开目录", str(exc))
 
@@ -372,6 +638,7 @@ class Window(QWidget):
                 self.entries[name].check.setChecked(True)
         self.editor.clear()
         self.changed()
+        self.switch_list(False)
         self.scroller.ensureWidgetVisible(self.entries[groups[-1]])
         self.status.setText(f"已选中 {len(self.selected())} 个群")
         self.set_detail("点击「开始导出」后会自动检测手机并核对群名。")
@@ -407,6 +674,72 @@ class Window(QWidget):
         self.refresh_action()
         self.store_state()
 
+    def preview_orders(self):
+        if self.worker:
+            return
+        groups = self.selected()
+        recent = self.batch_folder
+        if recent and not (recent / "聊天记录.xlsx").exists():
+            candidates = list(recent.glob("*/聊天记录.xlsx"))
+            if len(candidates) == 1:
+                recent = candidates[0].parent
+        self.open_batch(recent, groups[0] if len(groups) == 1 else "")
+
+    def open_batch(self, recent, group=""):
+        if self.worker or self.order_page:
+            return
+        page = OrderDialog(self.pages, self.path.text(), recent, group)
+        self.order_page = page
+        self.home_size = self.size()
+        self.home_position = self.pos()
+        page.closed.connect(self.return_home)
+        self.pages.addWidget(page)
+        self.pages.setCurrentWidget(page)
+        self.hotkey.setEnabled(False)
+        self.setWindowTitle("工单预览 · 微信群聊导出助手")
+        if not self.isMaximized() and not self.isFullScreen():
+            area = self.screen().availableGeometry()
+            self.resize(max(self.width(), min(1160, area.width() - 40)),
+                        max(self.height(), min(815, area.height() - 66)))
+            if self.frameGeometry().right() > area.right() or self.frameGeometry().bottom() > area.bottom():
+                self.move(area.center() - self.rect().center())
+
+    def return_home(self):
+        page, self.order_page = self.order_page, None
+        self.pages.setCurrentWidget(self.home)
+        self.pages.removeWidget(page)
+        self.hotkey.setEnabled(True)
+        self.setWindowTitle("微信群聊导出助手")
+        if not self.isMaximized() and not self.isFullScreen():
+            self.resize(self.home_size)
+            self.move(self.home_position)
+        if page.output:
+            self.switch_list(True)
+            self.status.setText("已查看本地工单")
+            self.set_detail(str(page.output))
+        else:
+            self.refresh_history()
+        page.deleteLater()
+
+    def configure_key(self):
+        dialog = KeyDialog(self)
+        if dialog.exec() == QDialog.Accepted:
+            self.status.setText("华数 API Key 已保存")
+            self.set_detail("DeepSeek 读屏将使用本地配置文件中的密钥。")
+        dialog.deleteLater()
+
+    def save_current(self, *, deepseek=False):
+        self.launch(Job((), Path(self.path.text()), 1, current_only=True, deepseek=deepseek))
+
+    def approve_image(self, png):
+        worker = self.worker
+        try:
+            if worker and not worker.stop.is_set():
+                worker.key = confirm_image(self, png)
+        finally:
+            if worker:
+                worker.decision.set()
+
     def start_batch(self):
         if self.worker:
             return
@@ -422,20 +755,24 @@ class Window(QWidget):
             self.launch(job)
 
     def busy(self, value):
-        for w in [self.editor, self.browse, self.detect, self.all_pages, self.limited]:
+        self.history_list.setEnabled(not value)
+        for w in [self.editor, self.browse, self.detect, self.snapshot, self.cloud, self.key_settings, self.order_preview,
+                  self.all_pages, self.limited]:
             w.setEnabled(not value)
         self.all_button.setEnabled(not value and bool(self.entries))
         self.limit.setEnabled(not value and self.limited.isChecked())
         for entry in self.entries.values():
             entry.check.setEnabled(not value)
             entry.remove.setEnabled(not value)
-        self.stop.setEnabled(value and self.worker.job is not None)
+        self.stop.setEnabled(value and self.worker.job is not None and not self.worker.job.current_only)
         self.refresh_action()
 
     def launch(self, job):
         if self.worker:
             return
         self.worker = self.worker_factory(job)
+        if job and job.deepseek:
+            self.worker.preview.connect(self.approve_image)
         self.worker.event.connect(self.on_event)
         self.worker.finished.connect(self.finished)
         self.busy(True)
@@ -449,6 +786,7 @@ class Window(QWidget):
         self.progress.setRange(0, 0)
         if job:
             self.batch_folder = None
+        if job and not job.current_only:
             for n, e in self.entries.items():
                 e.show_state("排队中" if n in job.groups else "未选择")
         self.worker.start()
@@ -467,7 +805,20 @@ class Window(QWidget):
             self.device.setToolTip(text)
             self.device.setStyleSheet("color:#08745D;")
             self.status.setText("手机已连接")
-            self.set_detail("请在手机上打开微信，选好群聊后开始导出。")
+            if self.worker.job and self.worker.job.current_only:
+                self.status.setText("正在识别当前群聊…")
+                self.set_detail("只读取当前一屏，请保持微信在前台。")
+            else:
+                self.set_detail("请在手机上打开微信，选好群聊后开始导出。")
+        elif event in ("cancelled", "upload"):
+            self.status.setText(text)
+            self.set_detail("仅在确认后上传预览图，不会自动提交其他屏幕。")
+        elif event == "snapshot":
+            self.success = 1
+            self.status.setText("当前屏已导出，请核对原图")
+            self.set_detail(text)
+            self.progress.setRange(0, 1)
+            self.progress.setValue(1)
         elif event == "folder":
             self.batch_folder = Path(text)
         elif event == "fatal":
@@ -534,6 +885,9 @@ class Window(QWidget):
             dialog.exec()
 
     def closeEvent(self, event):
+        if self.order_page and not self.order_page.can_exit():
+            event.ignore()
+            return
         if self.worker:
             self.quit_after = True
             self.request_stop()

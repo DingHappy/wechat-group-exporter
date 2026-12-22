@@ -1,0 +1,80 @@
+name: Windows x64 test package
+
+on:
+  push:
+    branches: ['codex/windows-x64-test']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-test-package
+  cancel-in-progress: true
+
+jobs:
+  build:
+    if: github.repository == 'DingHappy/wechat-group-exporter'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: '1'
+      PIP_DISABLE_PIP_VERSION_CHECK: '1'
+      PIP_NO_INPUT: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install Windows dependencies
+        run: |
+          python -m pip install --only-binary=:all: -r requirements.txt
+          if ($LASTEXITCODE) { throw 'Dependency installation failed' }
+          python -m pip check
+      - name: Test local credential storage and UI with disposable values
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python tests/check_key_file.py
+          if ($LASTEXITCODE) { throw 'Local storage check failed' }
+          python tests/check_key_settings.py
+          if ($LASTEXITCODE) { throw 'Mock UI check failed' }
+          python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Build one-file app
+        run: ./build.ps1
+      - name: Verify Windows executable and embedded features
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path dist/WeChatGroupExporter.exe).Path
+          function Test-ExportFeature([string] $flag) {
+            $p = Start-Process -FilePath $exe -ArgumentList $flag -PassThru
+            if (-not $p.WaitForExit(120000)) { throw "Timeout for $flag" }
+            if ($p.ExitCode -ne 0) {
+              if (Test-Path self-test-error.txt) { Get-Content -Encoding utf8 self-test-error.txt }
+              throw "Failed $flag with exit code $($p.ExitCode)"
+            }
+            Write-Output "$flag passed"
+          }
+          Test-ExportFeature '--test-key-settings'
+          Test-ExportFeature '--test-order-preview'
+          $cap = Get-WindowsCapability -Online -Name 'Language.OCR~~~zh-CN~0.0.1.0' -ErrorAction SilentlyContinue
+          if ($cap.State -eq 'Installed' -and (Test-Path "$env:WINDIR/Fonts/msyh.ttc")) {
+            Test-ExportFeature '--self-test'
+          } else {
+            Write-Output 'Chinese OCR or font unavailable on this runner. Device OCR remains unverified.'
+          }
+          $digest = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  WeChatGroupExporter.exe" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          "SHA256 $digest" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+      - name: Upload test binary and checksum only
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: WeChatGroupExporter-Windows-x64-test
+          path: |
+            dist/WeChatGroupExporter.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

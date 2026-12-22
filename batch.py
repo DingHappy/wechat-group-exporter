@@ -1,5 +1,6 @@
 """Run each selected group on a single connected phone, in display order."""
 
+import io
 import os
 import re
 import shutil
@@ -8,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from capture import collect
+from capture import add_page, collect
 
 
 @dataclass(frozen=True)
@@ -16,6 +17,8 @@ class Job:
     groups: tuple[str, ...]
     destination: Path
     limit: int = 0
+    current_only: bool = False
+    deepseek: bool = False
 
 
 def split_names(text):
@@ -24,19 +27,23 @@ def split_names(text):
 
 
 def adb_location():
-    candidates = [shutil.which("adb.exe")]
+    executable = "adb.exe" if os.name == "nt" else "adb"
+    candidates = [shutil.which(executable)]
     for var in ("ANDROID_SDK_ROOT", "ANDROID_HOME"):
         if os.environ.get(var):
-            candidates.append(Path(os.environ[var]) / "platform-tools/adb.exe")
-    candidates.extend(
-        [
-            Path(os.environ.get("LOCALAPPDATA", "")) / "Android/Sdk/platform-tools/adb.exe",
-        ]
-    )
+            candidates.append(Path(os.environ[var]) / "platform-tools" / executable)
+    if os.name == "nt":
+        candidates.append(Path(os.environ.get("LOCALAPPDATA", "")) / "Android/Sdk/platform-tools/adb.exe")
+    else:
+        candidates.extend([
+            Path.home() / "Library/Android/sdk/platform-tools/adb",
+            Path("/opt/homebrew/bin/adb"),
+            Path("/usr/local/bin/adb"),
+        ])
     for candidate in candidates:
-        if candidate and Path(candidate).is_file():
+        if candidate and Path(candidate).is_file() and os.access(candidate, os.X_OK):
             return str(Path(candidate).resolve())
-    raise RuntimeError("找不到 adb.exe，请将 Android platform-tools 加入 PATH。")
+    raise RuntimeError("找不到 ADB，请安装 Android platform-tools 或设置 ANDROID_HOME。")
 
 
 def new_batch(destination):
@@ -45,7 +52,7 @@ def new_batch(destination):
     folder = destination / prefix
     for suffix in range(1000):
         try:
-            folder.mkdir()
+            folder.mkdir(mode=0o700)
             return folder
         except FileExistsError:
             folder = destination / f"{prefix}_{suffix + 1}"
@@ -65,17 +72,45 @@ def explain(exc):
     return f"操作中断（{type(exc).__name__}）"
 
 
-def run_job(job, phone, stop, emit, writer=None):
+def run_job(job, phone, stop, emit, writer=None, *, approve_image=None):
     """Emit (event, group name, detail) to the UI, without logging chat text."""
     if writer is None:
         from report import write_report
 
         writer = write_report
+    if job.deepseek and (not job.current_only or approve_image is None):
+        raise ValueError("云端识别需要单屏预览和确认。")
     model = phone.connect()
     emit("device", "", model)
     if stop.is_set():
         emit("end", "", "已停止")
         return
+    if job.current_only:
+        group, image = phone.current_group()
+        options = {}
+        if job.deepseek:
+            from deepseek_vision import transcribe
+            from report import CHAT_BOX
+
+            preview = io.BytesIO()
+            image.crop(CHAT_BOX).save(preview, format="PNG")
+            png = preview.getvalue()
+            key = approve_image(png)
+            if not key or stop.is_set():
+                emit("cancelled", "", "已取消，没有上传截图。")
+                return
+            emit("upload", "", "正在使用 DeepSeek Flash 识别已确认的截图…")
+            options["cloud_items"] = transcribe(png, key)
+        if stop.is_set():
+            raise InterruptedError
+        folder = new_batch(job.destination)
+        pages = []
+        with tempfile.TemporaryDirectory(dir=folder, prefix=".pages-") as scratch:
+            add_page(image, 0, Path(scratch), pages)
+            report = writer(folder, group, pages, "仅采集当前可见的一屏", lambda _: None, **options)
+        emit("folder", "", str(folder))
+        emit("snapshot", "", f"共 {report['rows']} 条记录，其中 {report['texts']} 条文字消息")
+        return report
     folder = new_batch(job.destination)
     emit("folder", "", str(folder))
     for i, group in enumerate(job.groups, start=1):
@@ -101,7 +136,7 @@ def run_job(job, phone, stop, emit, writer=None):
                     problem = explain(exc)
                     reason = f"{problem}。已导出此前对齐的 {len(pages)} 屏。"
                 tell(f"正在整理 {len(pages)} 屏")
-                result_folder.mkdir()
+                result_folder.mkdir(mode=0o700)
                 report = writer(result_folder, group, pages, reason, tell)
             except Exception as exc:
                 if not pages:
