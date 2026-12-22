@@ -457,7 +457,11 @@ def write_report(
         (staging / pictures.name).mkdir()
         links = photos.publish(pages, staging) if photos else {}
         if photos:
+            photo_note = photos.summary(len(links))
             context += f" 聊天图片保存 {len(links)} 张，尝试 {len(photos.attempts)} 张。"
+            if photo_note:
+                context += photo_note + "。"
+
         if cloud_batch is not None:
             items = _batch_items(cloud_batch, pages, notify, staging, links)
         elif cloud_items is None:
@@ -513,5 +517,5 @@ def write_report(
             (staging / destination.name).rename(destination)
     result = {"rows": table.count, "texts": texts, "xlsx": str(xlsx), "md": str(md)}
     if photos:
-        result.update(photos=len(links), attempts=len(photos.attempts))
+        result.update(photos=len(links), attempts=len(photos.attempts), photo_note=photo_note)
     return result

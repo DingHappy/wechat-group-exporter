@@ -24,6 +24,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
@@ -42,6 +43,24 @@ jobs:
           python tests/check_key_settings.py
           if ($LASTEXITCODE) { throw 'Mock UI check failed' }
           python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Test photo saving with a synthetic menu and simulated Android album
+        shell: pwsh
+        run: |
+          python prepare_model.py
+          if ($LASTEXITCODE) { throw 'Model preparation failed' }
+          # Only compare against the specific build reported before this fix.
+          $base = '53ab65c01c103123646d3ffa786a79008309d5a7'
+          if ((git rev-parse 'HEAD^') -eq $base) {
+            $ref = Join-Path $env:RUNNER_TEMP 'photo-baseline'
+            git archive --format=zip -o "$ref.zip" $base batch.py chat_photos.py report.py local_ocr.py
+            if ($LASTEXITCODE) { throw 'Cannot prepare photo baseline' }
+            Expand-Archive -Path "$ref.zip" -DestinationPath $ref
+            Copy-Item rec.onnx,ocr.ps1 -Destination $ref
+            python tests/check_windows_photos.py $ref
+            if ($LASTEXITCODE) { throw 'Photo baseline did not reproduce' }
+          }
+          python tests/check_windows_photos.py
+          if ($LASTEXITCODE) { throw 'Photo save regression' }
       - name: Build one-file app
         run: ./build.ps1
       - name: Verify Windows executable and embedded features

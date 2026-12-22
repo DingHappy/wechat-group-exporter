@@ -1150,6 +1150,7 @@ class Window(QWidget):
         self.worker.finished.connect(self.finished)
         self.busy(True)
         self.messages = []
+        self.photo_results = []
         self.finished_groups = 0
         self.empty_groups = 0
         self.success = 0
@@ -1192,6 +1193,8 @@ class Window(QWidget):
             self.set_detail("仅在确认后上传预览图，不会自动提交其他屏幕。")
         elif event == "photo":
             self.status.setText(text)
+        elif event == "photo_result":
+            self.photo_results.append((name, text))
         elif event == "progress_day":
             self.set_detail(text)
         elif event == "no_today":
@@ -1246,6 +1249,13 @@ class Window(QWidget):
                 if self.empty_groups == len(self.worker.job.groups) and self.empty_groups:
                     self.set_detail("未识别到当日时间标记，本次没有保存或上传聊天记录。")
                     return
+            if self.worker.job and self.worker.job.download_photos and self.photo_results:
+                if len(self.photo_results) == 1:
+                    self.set_detail(self.photo_results[0][1])
+                else:
+                    self.set_detail("各群图片下载结果请悬停查看，详情见聊天记录.md。")
+                    self.detail.setToolTip("\n".join(f"{group}　{note}" for group, note in self.photo_results))
+                return
             self.set_detail(
                 "点击「导出历史」中的群名查看聊天记录。"
                 if self.success + self.partial

@@ -206,6 +206,50 @@ class ChatPhotoTests(unittest.TestCase):
         self.phone._input.assert_called_with(GALLERY, "keyevent", "4")
         self.assertEqual(self.phone.frame.call_count, 2)
 
+    def test_album_entry_written_late_is_retried_without_saving_twice(self):
+        self.phone._shell.side_effect = ["0", str(len(self.data))]
+        self.phone._device.return_value = self.data
+        new = {"/sdcard/Pictures/WeiXin/mmexport1234567891234.jpg"}
+        with patch("chat_photos._album", return_value=new):
+            result = _new_file(self.phone, set(), _sample(self.thumb), self.notify)
+        self.assertEqual(result, (self.data, "jpg"))
+        self.phone._device.assert_called_once()
+        self.notify.assert_not_called()
+
+    def test_failed_download_reports_stage_in_export_and_ui(self):
+        self.phone._focus.side_effect = [GALLERY, GALLERY, CHAT]
+        self.phone._screen.return_value = Image.new("RGB", SIZE, "black")
+        report = run_job(Job((), self.root, current_only=True, download_photos=True),
+                         self.phone, self.stop, self.notify)
+        self.assertEqual((report["photos"], report["attempts"]), (0, 1))
+        reason = "预览大图与聊天缩略图未能核对"
+        self.assertIn(reason, report["photo_note"])
+        self.assertIn(reason, Path(report["md"]).read_text(encoding="utf-8-sig"))
+        self.assertIn(reason, self.notify.call_args.args[-1])
+        self.assertTrue(list(self.root.rglob("000001.png")))
+
+    def test_empty_album_is_distinct_from_no_candidate(self):
+        self.assertIn("未识别到完整", self.photos.summary(0))
+        with patch("chat_photos._album", return_value=set()):
+            self.assertIsNone(_new_file(self.phone, set(), _sample(self.thumb), self.photos._miss))
+        self.assertIn("未发现新增照片", self.photos.summary(0))
+
+    def test_menu_fallback_never_guesses_an_ambiguous_or_unchanged_action(self):
+        from chat_photos import _windows_save_point
+
+        viewer = Image.new("RGB", SIZE, "black")
+        menu = Image.new("RGB", SIZE, "white")
+        for count in range(4):
+            menu.paste("black", (55 + count * 245, 1970, 183 + count * 245, 2014))
+        reader = Mock()
+        reader.scan.side_effect = [(label, .99) for label in ["保存图片", "编辑", "取消", "保存图片"]]
+        self.assertIsNone(_windows_save_point(menu, viewer, reader))
+        reader.scan.reset_mock()
+        self.assertIsNone(_windows_save_point(menu, menu, reader))
+        reader.scan.assert_not_called()
+        reader.scan.side_effect = [("保存图片", .99), ("编辑", .99), ("?", 0), ("?", 0)]
+        self.assertIsNone(_windows_save_point(menu, viewer, reader))
+
     def test_export_aligned_pages_downloads_before_swipe_only_once(self):
         current, _ = scene()
         previous, _ = scene(start=950)

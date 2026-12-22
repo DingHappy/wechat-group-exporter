@@ -115,7 +115,9 @@ def _transcribe_group(group, pages, temp, stop, tell, approve):
 def _photo_summary(report):
     if "photos" not in report:
         return ""
-    return f" · 聊天图片 {report['photos']} 张，尝试 {report['attempts']} 张"
+    note = report.get("photo_note")
+    return (f" · 聊天图片 {report['photos']} 张，尝试 {report['attempts']} 张"
+            + (f" · {note}" if note else ""))
 
 
 def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_group=None):
@@ -281,8 +283,10 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
                 ) from exc
             else:
                 shutil.rmtree(temp, ignore_errors=True)
+            if job.download_photos and "photos" in report:
+                emit("photo_result", group, _photo_summary(report).removeprefix(" · "))
             if part:
-                emit("partial", group, f"{len(pages)} 屏 · {problem}")
+                emit("partial", group, f"{len(pages)} 屏 · {problem}" + _photo_summary(report))
             else:
                 emit("saved", group, f"{len(pages)} 屏 · {report['rows']} 条" + _photo_summary(report))
         except InterruptedError:

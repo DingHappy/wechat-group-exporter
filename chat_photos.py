@@ -3,6 +3,8 @@
 import io
 import re
 import shutil
+import sys
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -71,18 +73,28 @@ def _album(phone):
                 r"mmexport[0-9]{10,20}\.(?:jpe?g|png|webp)", line.rpartition("/")[2], re.I)}
 
 
-def _new_file(phone, before, sample):
-    for delay in (.65, .8, 1.2, 1.5):
+def _skip(notify, reason):
+    if notify is not None:
+        notify(reason)
+    return None
+
+
+def _new_file(phone, before, sample, notify=None):
+    reason = "微信相册未发现新增照片，请检查相册权限和保存路径"
+    for delay in (.65, .8, 1.2, 1.5, 2.0):
         phone._wait(delay)
         paths = _album(phone) - before
         if not paths:
             continue
         if len(paths) != 1:
-            return None
+            return _skip(notify, "相册同时出现多个新文件，无法确认照片")
         path = paths.pop()
         size = phone._shell("stat", "-c", "%s", path)
-        if not size.isdigit() or not 0 < int(size) <= 32 * 1024**2:
-            return None
+        reason = "相册文件尚未写完或读取不完整"
+        if not size.isdigit() or not int(size):
+            continue
+        if int(size) > 32 * 1024**2:
+            return _skip(notify, "相册照片超过 32 MB")
         data = phone._device("exec-out", "cat", path)
         if len(data) != int(size):
             continue
@@ -90,26 +102,71 @@ def _new_file(phone, before, sample):
             with Image.open(io.BytesIO(data)) as original:
                 ext = FORMATS.get(original.format)
                 if not ext or original.width * original.height > 40_000_000 or getattr(original, "is_animated", False):
-                    return None
+                    return _skip(notify, "相册图片格式或尺寸不支持")
                 original.draft("RGB", (512, 512))
                 if _matches(sample, ImageOps.exif_transpose(original).convert("RGB")):
                     return data, ext
         except (OSError, ValueError, Image.DecompressionBombError):
             continue
-        return None
-    return None
+        return _skip(notify, "相册照片与聊天缩略图不匹配")
+    return _skip(notify, reason)
+
+
+SAVE_ACTIONS = {"保存图片", "保存到手机", "保存到相册"}
+MENU_ACTIONS = {"发送给朋友", "转发", "收藏", "编辑", "翻译", "提取文字", "搜一搜", "取消"}
+
+
+def _save_labels(lines):
+    return [(x, y, r, b) for text, x, y, r, b in lines
+            if "".join(text.split()) in SAVE_ACTIONS
+            and 0 < x < r < SIZE[0] and SIZE[1] * .55 < y < b < SIZE[1]]
 
 
 def _save_point(lines):
-    labels = [(x, y, r, b) for text, x, y, r, b in lines
-              if "".join(text.split()) in ("保存图片", "保存到手机", "保存到相册")
-              and 0 < x < r < SIZE[0] and SIZE[1] * .55 < y < b < SIZE[1]]
-    if len(labels) == 1:
-        return labels[0]
-    return None
+    labels = _save_labels(lines)
+    return labels[0] if len(labels) == 1 else None
 
 
-def _from_viewer(phone, box, sample):
+def _menu_items(menu, viewer, reader):
+    """Read individual labels in a newly opened light action sheet, never the photo."""
+    top = int(SIZE[1] * .55)
+    pixels = np.asarray(menu)[top:]
+    original = np.asarray(viewer)[top:]
+    ink = pixels.max(axis=2) < 164
+    # Icons, the system navigation bar and the photo itself are not labels.
+    for y, end in _runs(ink.sum(axis=1) >= 3, 4):
+        if not 20 <= end - y <= 118:
+            continue
+        band = pixels[y:end]
+        if (band.min(axis=2) > 215).mean() < .55:
+            continue
+        for x, right in _runs(ink[y:end].any(axis=0), 18):
+            if not 38 <= right - x <= 340:
+                continue
+            # Neighbouring actions can wrap onto a second line.
+            indices = np.flatnonzero(ink[y:end, x:right].any(axis=1))
+            start, stop = y + int(indices[0]), y + int(indices[-1]) + 1
+            if not 20 <= stop - start <= 72:
+                continue
+            patch = pixels[start:stop, x:right]
+            change = np.abs(patch.astype(np.int16) - original[start:stop, x:right]).max(axis=2)
+            if (change > 25).mean() < .18:
+                continue
+            text, score = reader.scan(patch)
+            label = "".join(text.split())
+            if score >= .90 and label in SAVE_ACTIONS | MENU_ACTIONS:
+                yield label, x, top + start, right, top + stop
+
+
+def _windows_save_point(menu, viewer, reader):
+    items = list(_menu_items(menu, viewer, reader))
+    # Require context beyond the save text. Do not guess the button index.
+    if len({row[0] for row in items} & MENU_ACTIONS) < 2:
+        return None
+    return _save_point(items)
+
+
+def _from_viewer(phone, box, sample, notify=None):
     # Check the centered picture before opening any menu. The reference frame
     # has been rescaled independently along each axis, including letterboxing.
     viewer = phone._screen(GALLERY)
@@ -118,26 +175,39 @@ def _from_viewer(phone, box, sample):
     w, h = round((r - x) * scale), round((b - y) * scale)
     cx, cy = SIZE[0] // 2, SIZE[1] // 2
     if not _matches(sample, viewer.crop((cx - w//2, cy - h//2, cx + w//2, cy + h//2))):
-        return None
+        return _skip(notify, "预览大图与聊天缩略图未能核对")
     before = _album(phone)
     phone._input(GALLERY, "swipe", str(cx), str(cy), str(cx), str(cy), "750")
     phone._wait(.75)
     menu = phone._screen(GALLERY)
-    lines = list(phone.lines(menu))
-    label = _save_point(lines)
+    try:
+        lines = list(phone.lines(menu))
+    except RuntimeError:
+        if sys.platform != "win32":
+            raise
+        lines = []
+    label = _save_point(lines) if len(lines) >= 3 else None
+    if sys.platform == "win32" and not label and len(_save_labels(lines)) <= 1:
+        # Windows.Media.Ocr can merge an entire row or split a single label.
+        from report import Recognizer
+
+        label = _windows_save_point(menu, viewer, Recognizer())
+        native = _save_point(lines)
+        if label and native and (max(label[0], native[0]) >= min(label[2], native[2])
+                                 or max(label[1], native[1]) >= min(label[3], native[3])):
+            label = None
     # Avoid tapping text embedded in a photo when no menu appeared.
-    if (not label or len(lines) < 3
-            or menu.crop(label).tobytes() == viewer.crop(label).tobytes()):
+    if not label or menu.crop(label).tobytes() == viewer.crop(label).tobytes():
         phone._input(GALLERY, "keyevent", "4")
         phone._wait(.45)
-        return None
+        return _skip(notify, "未能识别唯一的「保存图片」菜单")
     # Never tap a guessed grid location or an OCR result from a stale menu.
     current = phone._screen(GALLERY)
     if current.crop(label).tobytes() != menu.crop(label).tobytes():
         raise RuntimeError("图片菜单发生变化，已暂停。请返回群聊。")
     l, t, r, b = label
     phone._input(GALLERY, "tap", str((l + r) // 2), str((t + b) // 2))
-    return _new_file(phone, before, sample)
+    return _new_file(phone, before, sample, notify)
 
 
 def _wait_for(phone, activity):
@@ -150,18 +220,18 @@ def _wait_for(phone, activity):
     return False
 
 
-def download(phone, box, thumbnail):
+def download(phone, box, thumbnail, notify=None):
     """Return unmodified file bytes only after returning to the same chat position."""
     if phone.frame().crop(box).tobytes() != thumbnail.tobytes():
-        return None
+        return _skip(notify, "缩略图发生变化，未打开照片")
     x, y, r, b = box
     phone._input(phone._activity, "tap", str((x + r) // 2), str((y + b) // 2))
     if not _wait_for(phone, GALLERY):
         phone.frame()
-        return None
+        return _skip(notify, "微信未打开图片预览页")
     sample = _sample(thumbnail)
     try:
-        result = _from_viewer(phone, box, sample)
+        result = _from_viewer(phone, box, sample, notify)
     finally:
         if not phone.stop.is_set() and phone._focus() == GALLERY:
             phone._input(GALLERY, "keyevent", "4")
@@ -188,6 +258,19 @@ class PhotoCollector:
         self.distance = 0
         self.attempts = set()
         self.saved = {}
+        self.issues = Counter()
+
+    def _miss(self, reason):
+        self.issues[reason] += 1
+        self.notify(reason + "，已保留消息截图")
+
+    def summary(self, linked):
+        issues = self.issues.copy()
+        if len(self.saved) > linked:
+            issues["与最终消息未匹配"] += len(self.saved) - linked
+        if not issues and not self.attempts:
+            return "导出范围内未识别到完整可下载的照片"
+        return "，".join(f"{reason}（{count}）" for reason, count in issues.items())
 
     def _attempted(self, position):
         return any(position + d in self.attempts for d in range(-4, 5))
@@ -223,9 +306,8 @@ class PhotoCollector:
                 del expected[key]
             self.attempts.add(position)
             self.notify(f"正在保存第 {len(self.attempts)} 张聊天图片")
-            result = download(self.phone, region, thumbnail)
+            result = download(self.phone, region, thumbnail, self._miss)
             if not result:
-                self.notify("无法核实聊天图片，已保留消息截图")
                 continue
             data, ext = result
             path = self.folder / f"微信图片-{len(self.saved) + 1:04d}.{ext}"
@@ -253,7 +335,7 @@ class PhotoCollector:
             if shift is None:
                 current, shift = _realign(self.phone, stop, reanchor, current, self.notify)
             if shift is None or self.distance + shift < -4:
-                self.notify("聊天位置未能核实，已保留消息截图")
+                self._miss("回查当日照片时聊天位置未能核实")
                 return
             self.distance += shift
         # Walk back over the verified overlap without adding transcript pages.
@@ -272,7 +354,7 @@ class PhotoCollector:
             self.distance += shift
             current = after
         if pending:
-            self.notify("部分当日照片未能重新定位，已保留消息截图")
+            self._miss("部分当日照片未能重新定位")
 
     def publish(self, pages, staging):
         """Recheck against final filtered blocks. Never publish discarded day-boundary images."""
