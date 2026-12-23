@@ -10,6 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from capture import AlignmentError, add_page, collect
+from phone import GroupNeedsReview
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,9 @@ class Job:
     deepseek: bool = False
     today_only: bool = False
     download_photos: bool = False
+    # On an explicit retry, keep the full first-pass list for ambiguous titles.
+    review_targets: tuple[str, ...] = ()
+    merge_history: bool = False
 
 
 def split_names(text):
@@ -130,6 +134,10 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
         writer = write_report
     if job.deepseek and not callable(approve_image if job.current_only else approve_group):
         raise ValueError("云端识别需要预览和确认。")
+    if job.review_targets and (job.current_only or not set(job.groups) <= set(job.review_targets)):
+        raise ValueError("补导范围超出原群聊清单。")
+    phone.batch_targets = job.review_targets or job.groups
+    phone.manual_retry = bool(job.review_targets)
     model = phone.connect()
     emit("device", "", model)
     if stop.is_set():
@@ -191,6 +199,21 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
         emit("snapshot", "", f"共 {report['rows']} 条记录，其中 {report['texts']} 条文字消息"
              + _photo_summary(report))
         return report
+    previous = {}
+    scope = ""
+    if job.merge_history:
+        from chat_history import find_previous
+
+        if job.today_only:
+            scope = f"仅当日（{day}）"
+        else:
+            try:
+                day = phone.local_date()
+                scope = f"{'最近采集' if job.limit else '全部采集'}（{day}）"
+            except (RuntimeError, OSError):
+                emit("progress_day", "", "无法核对手机日期，本次独立保存。")
+        if scope:
+            previous = find_previous(job.destination, job.groups, scope)
     folder = new_batch(job.destination)
     emit("folder", "", str(folder))
     for i, group in enumerate(job.groups, start=1):
@@ -252,7 +275,17 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
                             raise RuntimeError("手机日期已改变，请重新导出当日记录。")
                     reason = f"仅当日（{day}），从首个可辨认的当日时间标记开始。{reason}"
                 tell(f"正在整理 {len(pages)} 屏")
-                result_folder.mkdir(mode=0o700)
+                if scope and not window:
+                    try:
+                        if phone.local_date() == day:
+                            reason = f"{scope}。{reason}"
+                        else:
+                            previous.pop(group, None)
+                    except (RuntimeError, OSError):
+                        previous.pop(group, None)
+                if part or stop.is_set():
+                    reason += " 本次部分保存。"
+                    previous.pop(group, None)
                 options = {}
                 if job.download_photos:
                     options["photos"] = capture_options["photos"]
@@ -267,7 +300,16 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
                         emit("fallback", group, warning)
                 if options:
                     tell("正在生成 Excel、Markdown 和对照截图")
-                report = writer(result_folder, group, pages, reason, tell, **options)
+                if group in previous and not stop.is_set():
+                    from history_merge import save_with_history
+
+                    report = save_with_history(
+                        result_folder, previous[group], group, scope,
+                        lambda path: writer(path, group, pages, reason, tell, **options), tell,
+                    )
+                else:
+                    result_folder.mkdir(mode=0o700)
+                    report = writer(result_folder, group, pages, reason, tell, **options)
             except Exception as exc:
                 if job.today_only or not pages:
                     shutil.rmtree(temp, ignore_errors=True)
@@ -287,12 +329,26 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
                 emit("photo_result", group, _photo_summary(report).removeprefix(" · "))
             if part:
                 emit("partial", group, f"{len(pages)} 屏 · {problem}" + _photo_summary(report))
+            elif report.get("duplicate"):
+                emit("duplicate", group, f"无新增 · 跳过 {report['rows']} 条重复消息")
+            elif "added" in report:
+                change = f"新增 {report['added']} 条" if report["added"] else "已补充图片"
+                emit("saved", group, f"{change} · 合计 {report['rows']} 条"
+                     + _photo_summary(report))
             else:
-                emit("saved", group, f"{len(pages)} 屏 · {report['rows']} 条" + _photo_summary(report))
+                prefix = "历史不完整，独立保存" if report.get("merge_warning") else f"{len(pages)} 屏"
+                emit("saved", group, f"{prefix} · {report['rows']} 条" + _photo_summary(report))
         except InterruptedError:
             emit("stopped", group, "已停止")
+        except GroupNeedsReview as exc:
+            if stop.is_set():
+                emit("stopped", group, "已停止")
+            elif job.review_targets or len(job.groups) > 1:
+                emit("deferred", group, explain(exc))
+            else:
+                emit("error", group, explain(exc))
         except Exception as exc:
             emit("error", group, explain(exc))
-    if job.today_only and not any(folder.iterdir()):
+    if not any(folder.iterdir()):
         folder.rmdir()
     emit("end", "", "已停止" if stop.is_set() else "任务结束")

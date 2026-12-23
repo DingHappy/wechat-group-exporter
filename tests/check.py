@@ -3,6 +3,7 @@
 import sys
 import tempfile
 import threading
+from datetime import date
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -52,6 +53,9 @@ class Mock:
 
     def connect(self):
         return "模拟设备"
+
+    def local_date(self):
+        return date(2026, 1, 2)
 
     def open_group(self, group):
         self.opened.append(group)

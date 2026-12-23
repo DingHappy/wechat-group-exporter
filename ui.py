@@ -51,6 +51,21 @@ def label(text, role="small"):
     return item
 
 
+def result_notice(parent, title, messages):
+    """Keep the export summary readable when macOS uses dark appearance."""
+    dialog = QMessageBox(parent)
+    dialog.setObjectName("exportNotice")
+    dialog.setOption(QMessageBox.Option.DontUseNativeDialog)
+    dialog.setWindowTitle(title)
+    dialog.setTextFormat(Qt.PlainText)
+    dialog.setText(title)
+    dialog.setInformativeText("\n\n".join(messages[:4]))
+    if len(messages) > 4:
+        dialog.setDetailedText("\n\n".join(messages))
+    dialog.setDefaultButton(dialog.addButton("知道了", QMessageBox.AcceptRole))
+    return dialog
+
+
 def button(text, action, kind="", icon="", ink="#456760"):
     item = QPushButton(text)
     item.setObjectName(kind)
@@ -313,6 +328,73 @@ def confirm_image(parent, preview):
         dialog.deleteLater()
 
 
+class PendingCheck(QCheckBox):
+    def hitButton(self, point):
+        return self.rect().contains(point)
+
+
+class PendingGroups(QDialog):
+    """Choose which chats to open manually after the automatic pass."""
+
+    def __init__(self, parent, pending):
+        super().__init__(parent)
+        self.setObjectName("window")
+        self.setWindowTitle("待处理群聊")
+        self.resize(520, min(525, 176 + 76 * len(pending)))
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(12)
+        root.addWidget(label(f"待处理群聊  {len(pending)}", "section"))
+        hint = label("勾选要补导的群，按提示在手机上逐个打开。\n"
+                     "补导使用当前设置，另存一批，已导出的群不会重跑。", "small")
+        hint.setWordWrap(True)
+        root.addWidget(hint)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        contents = QWidget()
+        contents.setObjectName("list")
+        scroll.setWidget(contents)
+        rows = QVBoxLayout(contents)
+        rows.setContentsMargins(0, 0, 4, 0)
+        rows.setSpacing(8)
+        self.checks = {}
+        for name, reason in pending.items():
+            area = panel(rows, padding=12)
+            area.setSpacing(5)
+            check = PendingCheck(name.replace("&", "&&"))
+            check.setToolTip(name)
+            check.setCursor(Qt.PointingHandCursor)
+            check.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            check.setChecked(True)
+            self.checks[name] = check
+            area.addWidget(check)
+            note = label(reason, "bad")
+            note.setWordWrap(True)
+            area.addWidget(note)
+        rows.addStretch()
+        root.addWidget(scroll, 1)
+        actions = row(root)
+        actions.addStretch()
+        later = button("稍后处理", self.reject)
+        later.setDefault(True)
+        actions.addWidget(later)
+        self.proceed = button("", self.accept, "primary")
+        self.proceed.setAutoDefault(False)
+        actions.addWidget(self.proceed)
+        for check in self.checks.values():
+            check.toggled.connect(self.update_count)
+        self.update_count()
+
+    def selected(self):
+        return tuple(name for name, check in self.checks.items() if check.isChecked())
+
+    def update_count(self):
+        count = len(self.selected())
+        self.proceed.setEnabled(count > 0)
+        self.proceed.setText(f"开始补导（{count}）")
+
+
 class Worker(QThread):
     event = Signal(str, str, str)
     preview = Signal(object)
@@ -362,7 +444,6 @@ class Worker(QThread):
                         phone.search_ocr = SearchOCR()
                     phone.confirm_chat = self.confirm_chat
                     phone.manual_open = lambda name: self.confirm_chat(name, "open_chat")
-                    phone.batch_targets = self.job.groups
                     run_job(self.job, phone, self.stop, self.event.emit,
                             approve_image=self.approve_image, approve_group=self.approve_image)
         except InterruptedError:
@@ -375,6 +456,8 @@ class GroupRow(QFrame):
     def __init__(self, name, selected, owner):
         super().__init__()
         self.setObjectName("entry")
+        self.setCursor(Qt.PointingHandCursor)
+        self._row_pressed = False
         self.name = name
         line = QHBoxLayout(self)
         line.setContentsMargins(12, 7, 8, 7)
@@ -398,6 +481,29 @@ class GroupRow(QFrame):
         line.addWidget(self.remove)
         self.update_style()
         self.note.setText("等待导出" if selected else "未选择")
+
+    def _selectable(self, point):
+        return (self.check.isEnabled() and self.rect().contains(point)
+                and (self.remove.isHidden() or not self.remove.geometry().contains(point)))
+
+    def mousePressEvent(self, event):
+        # The checkbox and remove button handle their own clicks. Qt forwards
+        # clicks in the unused checkbox width, margins and status label here.
+        self._row_pressed = (event.button() == Qt.LeftButton
+                             and self._selectable(event.position().toPoint()))
+        if self._row_pressed:
+            event.accept()
+        else:
+            super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._row_pressed and event.button() == Qt.LeftButton:
+            self._row_pressed = False
+            event.accept()
+            if self._selectable(event.position().toPoint()):
+                self.check.click()
+        else:
+            super().mouseReleaseEvent(event)
 
     def update_style(self):
         self.setProperty("chosen", self.check.isChecked())
@@ -434,6 +540,8 @@ class Window(QWidget):
         self.crm_query = None
         self.crm_reselect = {}
         self.batch_folder = None
+        self.pending_groups = {}
+        self.review_targets = ()
         self.messages = []
         self.quit_after = False
         self.state = self.load_state()
@@ -489,6 +597,7 @@ class Window(QWidget):
             "destination": self.path.text(),
             "limit": 0 if self.all_pages.isChecked() else self.limit.value(),
             "today_only": self.today.isChecked(),
+            "merge_history": self.merge_history.isChecked(),
         }
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -531,6 +640,10 @@ class Window(QWidget):
             """)
             tabs.addWidget(tab)
         tabs.addStretch()
+        self.pending_button = button("", self.review_pending, "soft")
+        self.pending_button.setToolTip("查看需要手动打开的群，只补导选中的群。")
+        self.pending_button.hide()
+        tabs.addWidget(self.pending_button)
         rule(left)
         self.group_inputs = QWidget()
         inputs = QVBoxLayout(self.group_inputs)
@@ -717,6 +830,14 @@ class Window(QWidget):
         self.order_preview = button("工单预览…", self.preview_orders, "soft")
         self.order_preview.setToolTip("查看历史识别记录，对照原话编辑和确认本地工单")
         files.addWidget(self.order_preview)
+        self.merge_history = QCheckBox("合并同群记录，跳过重复消息")
+        self.merge_history.setChecked(self.state.get("merge_history", True) is not False)
+        self.merge_history.setToolTip(
+            "按保存位置、完整群名、采集模式和手机日期匹配上次导出。"
+            "「当日」只合并手机当天的消息。有新增时另存完整记录，原文件保留。"
+            "识别后查重，付费识别仍按用量计费。「仅导出当前屏」单独保存。"
+        )
+        right.addWidget(self.merge_history)
         right.addWidget(label("Excel 表格  /  Markdown 文档  /  对照截图", "normal"))
         rule(right)
         folder = row(right, 3)
@@ -823,6 +944,7 @@ class Window(QWidget):
         self.listbox.insertWidget(self.listbox.count() - 1, entry)
 
     def change_source(self, online):
+        self.clear_pending()
         self.online = online
         if self.online:
             self.entries = {}
@@ -858,6 +980,7 @@ class Window(QWidget):
     def configure_crm(self):
         dialog = crm_ui.CrmSettings(self)
         if dialog.exec() == QDialog.Accepted:
+            self.clear_pending()
             self.clear_online()
             self.load_online()
         dialog.deleteLater()
@@ -866,6 +989,7 @@ class Window(QWidget):
         if self.worker or not self.online:
             return
         self.crm_reselect = {n: self.online_ids[n] for n in self.selected()}
+        self.pending_button.setEnabled(False)
         self.clear_online()
         self.changed()
         self.crm_load.setVisible(False)
@@ -914,12 +1038,18 @@ class Window(QWidget):
             return
         found = query.result
         self.online_ids = {n: ident for n, ident in found.items() if ident is not None}
+        for name, (_, ident) in list(self.pending_groups.items()):
+            if self.online_ids.get(name) != ident:
+                del self.pending_groups[name]
         for name, ident in self.online_ids.items():
             self.insert(name, previous.get(name) == ident)
             entry = self.entries[name]
             entry.remove.hide()
             entry.check.setEnabled(not self.worker)
             entry.show_state(f"ID {ident}")
+            if name in self.pending_groups:
+                self.mark_pending(name)
+        self.update_pending()
         skipped = len(found) - len(self.entries)
         self.empty.setText("暂无可用的线上群名。")
         self.changed()
@@ -934,7 +1064,7 @@ class Window(QWidget):
         text = self.crm_search.text().strip().casefold()
         for name, entry in self.entries.items():
             match = text in name.casefold() or text in str(self.online_ids[name])
-            entry.setVisible(match or entry.check.isChecked())
+            entry.setVisible(match or entry.check.isChecked() or name in self.pending_groups)
         self.all_button.setEnabled(not text and bool(self.entries) and not self.worker)
         if self.entries:
             self.empty.setText("未找到符合条件的群名。")
@@ -943,6 +1073,8 @@ class Window(QWidget):
     def discard(self, name):
         if self.worker:
             return
+        self.pending_groups.pop(name, None)
+        self.update_pending()
         item = self.entries.pop(name)
         item.hide()
         self.listbox.removeWidget(item)
@@ -1083,14 +1215,22 @@ class Window(QWidget):
             if worker.stop.is_set():
                 return
             box = QMessageBox(self)
+            box.setOption(QMessageBox.Option.DontUseNativeDialog)
             box.setTextFormat(Qt.PlainText)
+            retry = worker.job and worker.job.review_targets
             if manual:
-                box.setWindowTitle("在手机上打开群聊")
+                box.setWindowTitle("补导群聊" if retry else "在手机上打开群聊")
                 box.setText(f"请在手机微信中打开「{name}」")
-                box.setInformativeText(
-                    "未能自动确认目标群。请手动搜索并进入群聊，收起键盘后再继续。"
-                    "无需安装输入法，助手会重新核对当前页面。"
-                )
+                if retry:
+                    box.setInformativeText(
+                        f"补导 {self.finished_groups + 1} / {len(worker.job.groups)}  ·  "
+                        "请进入目标群并收起键盘。跳过后仍保留在待处理列表。"
+                    )
+                else:
+                    box.setInformativeText(
+                        "未能自动确认目标群。请手动搜索并进入群聊，收起键盘后再继续。"
+                        "无需安装输入法，助手会重新核对当前页面。"
+                    )
                 proceed = box.addButton("已打开，核对群名", QMessageBox.AcceptRole)
             else:
                 box.setWindowTitle("确认当前群聊")
@@ -1098,13 +1238,47 @@ class Window(QWidget):
                 box.setInformativeText("助手没能从标题认出这个群。继续后，聊天记录将保存在该群名下。")
                 proceed = box.addButton("是，继续导出", QMessageBox.AcceptRole)
             skip = box.addButton("跳过此群", QMessageBox.RejectRole)
+            stop_retry = None
+            if retry and self.finished_groups + 1 < len(worker.job.groups):
+                stop_retry = box.addButton("停止补导", QMessageBox.DestructiveRole)
             box.setDefaultButton(skip)
             box.setEscapeButton(skip)
             box.exec()
+            if stop_retry and box.clickedButton() is stop_retry:
+                self.request_stop()
             worker.chat_approved = box.clickedButton() is proceed
             box.deleteLater()
         finally:
             worker.chat_decision.set()
+
+    def update_pending(self):
+        count = len(self.pending_groups)
+        self.pending_button.setText(f"待处理 {count}")
+        self.pending_button.setVisible(bool(count))
+        self.pending_button.setEnabled(not self.worker and not self.crm_query and bool(self.entries))
+
+    def clear_pending(self):
+        self.pending_groups.clear()
+        self.review_targets = ()
+        self.update_pending()
+
+    def mark_pending(self, name):
+        reason, _ = self.pending_groups[name]
+        self.entries[name].show_state(f"待处理 · {reason}", "bad")
+
+    def review_pending(self):
+        if self.worker or self.crm_query or not self.pending_groups:
+            return
+        pending = {name: reason for name, (reason, ident) in self.pending_groups.items()
+                   if name in self.entries and self.online_ids.get(name) == ident}
+        if not pending:
+            return
+        dialog = PendingGroups(self, pending)
+        try:
+            if dialog.exec() == QDialog.Accepted and dialog.selected():
+                self.launch_groups(dialog.selected(), review_targets=self.review_targets)
+        finally:
+            dialog.deleteLater()
 
     def start_batch(self):
         if self.worker:
@@ -1112,25 +1286,30 @@ class Window(QWidget):
         if not self.online and self.editor.toPlainText().strip():
             self.add_groups()
         if self.selected():
-            self.store_state()
-            job = Job(
-                self.selected(),
-                Path(self.path.text()),
-                self.limit.value() if self.limited.isChecked() else 0,
-                deepseek=self.recognition.currentData(),
-                today_only=self.today.isChecked(),
-                download_photos=self.download_photos.isChecked(),
-            )
-            self.launch(job)
+            self.launch_groups(self.selected())
+
+    def launch_groups(self, groups, *, review_targets=()):
+        self.store_state()
+        self.launch(Job(
+            groups, Path(self.path.text()),
+            self.limit.value() if self.limited.isChecked() else 0,
+            deepseek=self.recognition.currentData(),
+            today_only=self.today.isChecked(),
+            download_photos=self.download_photos.isChecked(),
+            review_targets=review_targets,
+            merge_history=self.merge_history.isChecked(),
+        ))
 
     def busy(self, value):
+        self.update_pending()
         self.history_list.setEnabled(not value)
         self.exports_list.setEnabled(not value)
         for control in self.online_controls:
             control.setEnabled(not value and self.crm_query is None)
         for w in [self.source_mode, self.editor, self.browse,
                   self.detect, self.snapshot, self.key_settings,
-                  self.download_photos, self.order_preview, self.all_pages, self.today, self.limited, self.recognition]:
+                  self.download_photos, self.merge_history, self.order_preview,
+                  self.all_pages, self.today, self.limited, self.recognition]:
             w.setEnabled(not value)
         self.all_button.setEnabled(not value and bool(self.entries) and not self.crm_search.text().strip())
         self.limit.setEnabled(not value and self.limited.isChecked())
@@ -1153,6 +1332,8 @@ class Window(QWidget):
         self.photo_results = []
         self.finished_groups = 0
         self.empty_groups = 0
+        self.duplicate_groups = 0
+        self.error_groups = 0
         self.success = 0
         self.partial = 0
         self.failed = False
@@ -1162,9 +1343,15 @@ class Window(QWidget):
         if job:
             self.batch_folder = None
         if job and not job.current_only:
+            if not job.review_targets:
+                self.clear_pending()
+                self.review_targets = job.groups
             self.switch_list("groups")
             for n, e in self.entries.items():
-                e.show_state("排队中" if n in job.groups else "未选择")
+                if n in job.groups:
+                    e.show_state("排队中")
+                elif not job.review_targets:
+                    e.show_state("未选择")
         self.worker.start()
 
     def set_detail(self, text):
@@ -1216,7 +1403,7 @@ class Window(QWidget):
             self.set_detail(text)
             self.messages.append(text)
         elif event == "fallback":
-            self.messages.append(name + "　" + text)
+            self.messages.append(f"{name}\n{text}" if name else text)
         elif event == "progress":
             self.status.setText(
                 f"{self.finished_groups + 1} / {len(self.worker.job.groups)}   {name}"
@@ -1225,27 +1412,50 @@ class Window(QWidget):
             self.scroller.ensureWidgetVisible(self.entries[name])
             self.set_detail(text)
             self.status.setToolTip(name)
-        elif event in ("saved", "partial", "error", "stopped", "empty"):
+        elif event in ("saved", "partial", "error", "stopped", "empty", "deferred", "duplicate"):
             self.finished_groups += 1
+            if event == "duplicate":
+                self.duplicate_groups += 1
             if event == "empty":
                 self.empty_groups += 1
             if event == "saved":
                 self.success += 1
             if event == "partial":
                 self.partial += 1
+            if event == "error":
+                self.error_groups += 1
             if event in ("partial", "error"):
-                self.messages.append(name + "　" + text)
-            role = {"saved": "good", "empty": "small"}.get(event, "bad")
-            self.entries[name].show_state(text, role)
+                state = "部分保存" if event == "partial" else "未导出"
+                self.messages.append(f"{name}  ·  {state}\n{text}")
+            if event == "deferred":
+                self.pending_groups[name] = (text, self.online_ids.get(name))
+                self.mark_pending(name)
+            else:
+                if event in ("saved", "partial", "empty", "duplicate"):
+                    self.pending_groups.pop(name, None)
+                role = {"saved": "good", "empty": "small", "duplicate": "small"}.get(event, "bad")
+                self.entries[name].show_state(text, role)
+            self.update_pending()
             self.progress.setRange(0, len(self.worker.job.groups))
             self.progress.setValue(self.finished_groups)
         elif event == "end":
             summary = f"{text}  ·  已导出 {self.success} 群，部分保存 {self.partial} 群"
+            if self.duplicate_groups:
+                summary += f"，无新增 {self.duplicate_groups} 群"
             if self.empty_groups:
                 summary += f"，跳过 {self.empty_groups} 群"
+            if self.error_groups:
+                summary += f"，失败 {self.error_groups} 群"
             self.status.setText(summary)
-            if self.worker.job and self.worker.job.today_only and not (self.success or self.partial):
+            if self.batch_folder and not self.batch_folder.is_dir():
                 self.batch_folder = None
+            if self.pending_groups:
+                self.set_detail(f"还有 {len(self.pending_groups)} 个群待处理，点击「待处理」可单独补导。")
+                return
+            if self.duplicate_groups and self.duplicate_groups == len(self.worker.job.groups):
+                self.set_detail("没有新增消息，已跳过重复导出。可在「导出历史」查看原记录。")
+                return
+            if self.worker.job and self.worker.job.today_only and not (self.success or self.partial):
                 if self.empty_groups == len(self.worker.job.groups) and self.empty_groups:
                     self.set_detail("未识别到当日时间标记，本次没有保存或上传聊天记录。")
                     return
@@ -1274,24 +1484,23 @@ class Window(QWidget):
         self.worker = None
         worker.deleteLater()
         self.busy(False)
-        if worker.job and (self.success or self.partial):
+        if worker.job and (self.success or self.partial or self.duplicate_groups):
             self.switch_list("exports")
         if self.progress.maximum() == 0:
             self.progress.setRange(0, 1)
             self.progress.setValue(0)
         for e in self.entries.values():
-            if e.note.text() == "排队中":
+            if e.name in self.pending_groups:
+                self.mark_pending(e.name)
+            elif e.note.text() == "排队中":
                 e.show_state("未执行")
         if self.quit_after:
             self.close()
         elif self.messages:
-            dialog = QMessageBox(self)
-            dialog.setWindowTitle("导出提示" if worker.job else "连接提示")
-            dialog.setTextFormat(Qt.PlainText)
-            dialog.setText("\n\n".join(self.messages[:4]))
-            if len(self.messages) > 4:
-                dialog.setDetailedText("\n".join(self.messages))
+            title = "导出提示" if worker.job else "连接提示"
+            dialog = result_notice(self, title, self.messages)
             dialog.exec()
+            dialog.deleteLater()
 
     def closeEvent(self, event):
         if self.order_page and not self.order_page.can_exit():

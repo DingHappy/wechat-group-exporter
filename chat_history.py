@@ -1,5 +1,6 @@
 """Local transcript history, independent of paid work-order generation."""
 
+import re
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -35,12 +36,20 @@ def _summary(path, modified_ns, size):
             source = "华数 + 本地" if "本地 OCR" in context else "华数 DeepSeek"
         elif "本地 OCR" in context:
             source = "本地 OCR"
-        return title.removesuffix(" · 聊天记录").strip(), count, source
+        return title.removesuffix(" · 聊天记录").strip(), count, source, context
     finally:
         book.close()
 
 
-def exports(destination):
+def export_scope(context):
+    """Only trust the phone date recorded by the batch, never a menu or file date."""
+    if any(marker in context for marker in ("当前屏", "当前可见的一屏", "部分保存", "已导出此前对齐")):
+        return None
+    scopes = re.findall(r"(?:仅当日|最近采集|全部采集)（\d{4}-\d\d-\d\d）", context)
+    return scopes[0] if len(scopes) == 1 else None
+
+
+def exports(destination, *, scope=None):
     """Single-screen files sit in a batch. Each multi-group file is one level deeper."""
     root = Path(destination)
     entries = []
@@ -58,12 +67,24 @@ def exports(destination):
                 ):
                     continue
                 stat = path.stat()
-                name, count, source = _summary(path, stat.st_mtime_ns, stat.st_size)
+                name, count, source, context = _summary(path, stat.st_mtime_ns, stat.st_size)
+                if scope and (not count or len(parts) != 3 or export_scope(context) != scope):
+                    continue
                 stamp = datetime.fromtimestamp(stat.st_mtime).astimezone()
                 entries.append((stamp, path, name, count, source))
             except Exception:  # One unreadable or incomplete workbook must not block the UI.
                 failures += 1
     return sorted(entries, reverse=True), failures
+
+
+def find_previous(destination, groups, scope):
+    """Use the most recent matching batch per group, never a single-screen preview."""
+    previous = {}
+    selected = set(groups)
+    for _, path, group, _, _ in exports(destination, scope=scope)[0]:
+        if group in selected:
+            previous.setdefault(group, path)
+    return previous
 
 
 class TranscriptPage(QWidget):

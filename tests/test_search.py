@@ -138,6 +138,53 @@ class SimulatedPhone(Phone):
 
 
 class NavigationTests(unittest.TestCase):
+    def test_second_group_waits_for_settled_toolbar_before_first_swipe(self):
+        phone = SimulatedPhone([SECTION, COLLAPSED])
+        phone.batch_targets = ("模拟甲群", NAME)
+        phone.activity = CHAT
+        phone._attach(phone.screen, CHAT, phone.batch_targets[0])
+        moving = phone.screen.copy()
+        ImageDraw.Draw(moving).rectangle((10, 2300, 41, 2425), fill="white")
+        frames = [moving, phone.screen, phone.screen, phone.screen]
+        phone._capture = Mock(side_effect=frames)
+        self.assertIs(phone._finish_open(NAME), phone.screen)
+        self.assertEqual(phone._capture.call_count, 3)
+        self.assertEqual(phone._target, NAME)
+        self.assertIs(phone.frame(), phone.screen)
+        self.assertFalse(phone.taps)
+
+    def test_moving_toolbar_cannot_authorize_capture(self):
+        phone = SimulatedPhone([SECTION, COLLAPSED])
+        phone.activity = CHAT
+        moving = phone.screen.copy()
+        ImageDraw.Draw(moving).rectangle((10, 2300, 41, 2425), fill="white")
+        phone._capture = Mock(side_effect=[moving, phone.screen] * 2)
+        with self.assertRaisesRegex(RuntimeError, "未开始采集"):
+            phone._finish_open(NAME)
+        self.assertFalse(phone._activity)
+        self.assertFalse(phone.taps)
+
+    def test_short_screen_skips_only_the_scrolling_rows_below_header(self):
+        phone = SimulatedPhone([SECTION, COLLAPSED])
+        phone.activity = CHAT
+        phone.screen.info["rescaled"] = True
+        phone.screen.paste("#d0d0d0", (0, 264, SIZE[0], 265))
+        phone._attach(phone.screen, CHAT)  # User-confirmed chat without an OCR fallback.
+        phone.screen.paste("#151515", (160, 263, 805, 278))
+        self.assertIs(phone.frame(), phone.screen)
+        phone.screen.paste("#151515", (190, 164, 812, 201))
+        with self.assertRaisesRegex(RuntimeError, "群名"):
+            phone.frame()
+        self.assertFalse(phone._activity)
+
+    def test_toolbar_still_checked_after_stabilization(self):
+        phone = SimulatedPhone([SECTION, COLLAPSED])
+        phone._search(NAME)
+        ImageDraw.Draw(phone.screen).rectangle((10, 2300, 41, 2425), fill="white")
+        with self.assertRaisesRegex(RuntimeError, "底部工具栏"):
+            phone.frame()
+        self.assertFalse(phone._activity)
+
     def test_search_to_chat(self):
         phone = SimulatedPhone([SECTION, COLLAPSED])
         self.assertIs(phone._search(NAME), phone.screen)
@@ -322,6 +369,17 @@ class WindowsSearchTests(unittest.TestCase):
         self.assertEqual(self.phone._field_state(self.phone.screen, NAME), "unknown")
         self.reader._model.scan.return_value = ("搜索", .99)
         self.assertEqual(self.phone._field_state(self.phone.screen, NAME), "unknown")
+
+    def test_windows_batch_defers_uncertain_field_without_input_or_prompt(self):
+        from phone import GroupNeedsReview
+
+        self.phone.batch_targets = (NAME, "另一个群")
+        self.reader.field = Mock(return_value=("已有文字", False))
+        with self.assertRaises(GroupNeedsReview):
+            self.phone._search(NAME)
+        self.phone._enter_full_name.assert_not_called()
+        self.phone.manual_open.assert_not_called()
+        self.assertEqual(self.phone.taps, [(960, 212)])
 
     def test_uncertain_or_changing_field_never_types(self):
         for first in [("", True), ("搜索", True), ("搜索其他内容", False)]:
@@ -520,6 +578,33 @@ class NoImeNavigationTests(unittest.TestCase):
 
 
 class ConfirmationTests(unittest.TestCase):
+    def test_export_notice_keeps_light_background_and_readable_text(self):
+        import os
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtGui import QColor, QPalette
+        from PySide6.QtWidgets import QApplication, QLabel, QWidget
+        from design import STYLES
+        from ui import result_notice
+
+        app = QApplication.instance() or QApplication([])
+        parent = QWidget()
+        parent.setStyleSheet(STYLES)
+        box = result_notice(parent, "导出提示", ["模拟群  ·  未导出\n底部工具栏已变化。"])
+        palette = QPalette()
+        palette.setColor(QPalette.Window, QColor("#303030"))
+        box.setPalette(palette)
+        box.show()
+        app.processEvents()
+        try:
+            self.assertEqual(box.palette().color(QPalette.Window).name(), "#f3f6f7")
+            message = box.findChild(QLabel, "qt_msgbox_informativelabel")
+            self.assertEqual(message.palette().color(QPalette.WindowText).name(), "#274644")
+            self.assertIn("未导出\n", message.text())
+            self.assertEqual(box.defaultButton().text(), "知道了")
+        finally:
+            box.close()
+            parent.close()
+
     def test_desktop_confirmation_is_per_group_and_defaults_to_skip(self):
         import os
         import tempfile

@@ -22,8 +22,13 @@ IME = IME_PACKAGE + "/.ExportIme"
 CHAT = "com.tencent.mm.ui.chatting.ChattingUI"
 TITLE = (155, 143, 1005, 279)
 TOOLS = (10, 2300, 110, 2425)
+TOOL_CHANGE_LIMIT = .04
 Line = tuple[str, int, int, int, int]
 RETRY = "请在手机微信中打开目标群，收起键盘后重试。"
+
+
+class GroupNeedsReview(RuntimeError):
+    """A named chat needs help before its first page can be captured."""
 
 
 def _normal(text: str) -> str:
@@ -240,6 +245,7 @@ class Phone:
         self.confirm_chat: Callable[[str], bool] | None = None
         self.manual_open: Callable[[str], bool] | None = None
         self.batch_targets: tuple[str, ...] = ()
+        self.manual_retry = False
         self._activity = ""
         self._title = None
         self._target = ""
@@ -354,8 +360,20 @@ class Phone:
                 values[i] = str(round(int(values[i]) * self.screen_size[i % 2] / SIZE[i % 2]))
         self._shell("input", command, *values)
 
+    @staticmethod
+    def _title_region(image: Image.Image):
+        """A shorter screen can put scrolling messages inside the reference title crop."""
+        if image.info.get("rescaled"):
+            # Require a nearly full-width separator below the title, leaving room
+            # for the rows blended by bilinear scaling on either side of the line.
+            stripe = np.asarray(image.crop((0, 244, SIZE[0], TITLE[3])))[:, :, 0]
+            lines = np.flatnonzero((stripe < 230).mean(axis=1) > .98)
+            if len(lines):
+                return (*TITLE[:3], 244 + int(lines[0]) - 2)
+        return TITLE
+
     def _headings(self, im: Image.Image) -> list[str]:
-        crop = im.crop(TITLE)
+        crop = im.crop(self._title_region(im))
         names = [_normal(row[0]) for row in _visual_lines(self.lines(crop))]
         if self.search_ocr is not None:
             title = _normal(self.search_ocr.title(crop))
@@ -378,7 +396,7 @@ class Phone:
             return False
         if any(self._matches_target(text, name) for text in self._headings(im)):
             return True
-        wide = im.crop((105, TITLE[1], SIZE[0] - 105, TITLE[3]))
+        wide = im.crop((105, TITLE[1], SIZE[0] - 105, self._title_region(im)[3]))
         return any(self._matches_target(row[0], name) for row in _visual_lines(self.lines(wide)))
 
     def current_group(self) -> tuple[str, Image.Image]:
@@ -425,8 +443,9 @@ class Phone:
     def _attach(self, image: Image.Image, activity: str, target: str = "") -> Image.Image:
         self._require(activity)
         if not self._has_toolbar(image):
-            raise RuntimeError("未找到微信底部工具栏，请收起手机键盘或表情面板。")
-        self._title = np.asarray(image.crop(TITLE))
+            raise GroupNeedsReview("未找到微信底部工具栏，请收起手机键盘或表情面板。")
+        self._title_box = self._title_region(image)
+        self._title = np.asarray(image.crop(self._title_box))
         self._tools_box, self._composer_top = self._toolbar(image)
         self._tools = np.asarray(image.crop(self._tools_box))
         self._activity = activity
@@ -496,6 +515,8 @@ class Phone:
     def _manual_result(self, name: str, reason: str) -> None:
         # No further taps. Allow a desktop user to pick the row on the phone.
         # _search still checks the selected conversation and toolbar.
+        if self._defer_review():
+            raise GroupNeedsReview(reason)
         if self.manual_open:
             self._request_open(name)
             return None
@@ -513,12 +534,17 @@ class Phone:
     def _has_export_ime(self) -> bool:
         return IME in self._shell("ime", "list", "-a", "-s").splitlines()
 
+    def _defer_review(self) -> bool:
+        return len(self.batch_targets) > 1 and not self.manual_retry
+
     def _request_open(self, name: str) -> None:
+        if self._defer_review():
+            raise GroupNeedsReview("未能自动定位群聊，需要手动打开。")
         if not self.manual_open:
             raise RuntimeError("请在手机微信中打开目标群并收起键盘，再开始导出。无需安装输入法。")
         if not self.manual_open(name):
             self._wait()
-            raise RuntimeError("已跳过手动选群。")
+            raise GroupNeedsReview("已跳过手动选群。")
         self._wait()
 
     def _open_manually(self, name: str) -> Image.Image:
@@ -575,7 +601,7 @@ class Phone:
                 )
                 if re.search(r"\bresult=1\b", reply):
                     return
-            raise RuntimeError("完整群名未能输入微信搜索框。" + RETRY)
+            raise GroupNeedsReview("完整群名未能输入微信搜索框。" + RETRY)
         finally:
             commands = [("set", previous)]
             if not enabled and previous != IME:
@@ -635,7 +661,7 @@ class Phone:
             else:
                 if self.manual_open:
                     return self._open_manually(name)
-                raise RuntimeError("无法核对微信搜索框，未输入群名。" + RETRY)
+                raise GroupNeedsReview("无法核对微信搜索框，未输入群名。" + RETRY)
         else:
             screen = self._capture(SEARCH)
             field = screen.crop((185, 170, 980, 305))
@@ -646,7 +672,7 @@ class Phone:
             if "搜索" not in _normal(hint):
                 if code:
                     return self._open_manually(name)
-                raise RuntimeError("未确认微信搜索框为空。" + RETRY)
+                raise GroupNeedsReview("未确认微信搜索框为空。" + RETRY)
             # A changed search field can contain user input. Leave it alone.
             if code and self._capture(SEARCH).crop((185, 170, 980, 305)).tobytes() != field.tobytes():
                 return self._open_manually(name)
@@ -671,7 +697,7 @@ class Phone:
 
     def _finish_open(self, name: str, *, guided=False, manual=False) -> Image.Image:
         previous = None
-        delays = (0.8, 0.7, 0.85)
+        delays = (0.8, 0.35, 0.55, 0.8)
         if self.search_ocr is not None:
             delays += (0.55,)
         for delay in delays:
@@ -680,44 +706,58 @@ class Phone:
             image = self._capture(activity) if activity in (MAIN, CHAT) else None
             if (image is not None and self.verify_title(image, name)
                     and self._has_toolbar(image)):
-                if self.search_ocr is not None:
-                    # The composer can still be sliding in after the title is
-                    # visible. Start from two matching, independently checked frames.
-                    box, _ = self._toolbar(image)
-                    current = (activity, box, np.asarray(image.crop(box)))
-                    stable = (previous is not None and current[:2] == previous[:2]
-                              and np.mean(current[2] != previous[2]) <= 0.04)
-                    previous = current
-                    if not stable:
-                        continue
-                return self._attach(image, activity, name)
-            previous = None
-        if self.search_ocr is not None and (previous is not None or activity == SEARCH):
-            if self.manual_open and not manual and activity == SEARCH:
+                box, _ = self._toolbar(image)
+                tools = np.asarray(image.crop(box))
+                if (previous is not None and previous[:2] == (activity, box)
+                        and np.mean(tools != previous[2]) <= TOOL_CHANGE_LIMIT):
+                    return self._attach(image, activity, name)
+                if previous is not None and self.search_progress:
+                    self.search_progress(name, "已找到群聊，正在等待底部工具栏稳定")
+                previous = activity, box, tools
+            else:
+                previous = None
+        if previous is not None:
+            raise GroupNeedsReview("入群后工具栏尚未稳定，未开始采集。请收起键盘后重试。")
+        if self.search_ocr is not None and activity == SEARCH:
+            if self.manual_open and not manual:
                 return self._open_manually(name)
-            raise RuntimeError("聊天页尚未稳定，未开始采集。" + RETRY)
+            raise GroupNeedsReview("仍停在搜索页，未开始采集。" + RETRY)
         if guided:
             return self._open_manually(name)
         if (image is None or not self._has_toolbar(image)
                 or (activity == MAIN and any(_inbox_title(t) for t in self._headings(image)))):
-            raise RuntimeError("未进入可导出的聊天页面。" + RETRY)
+            raise GroupNeedsReview("未进入可导出的聊天页面。" + RETRY)
+        if self._defer_review():
+            raise GroupNeedsReview("未能自动核对群标题。")
+        if self.manual_retry and any(
+            self._matches_target(text, other) for text in self._headings(image)
+            for other in self.batch_targets if other != name
+        ):
+            raise GroupNeedsReview("当前打开的是清单中的其他群，请切换到目标群。")
         # When OCR cannot establish a match, the operator can identify this
         # conversation on the phone. A decision applies to this screen only.
         if not self.confirm_chat or not self.confirm_chat(name):
             self._wait()
-            raise RuntimeError("未确认当前聊天，已跳过该群。")
+            raise GroupNeedsReview("未确认当前聊天，已跳过该群。")
         self._wait()
         current = self._capture(activity)
-        if current.crop(TITLE).tobytes() != image.crop(TITLE).tobytes():
-            raise RuntimeError("确认时聊天页面发生变化，已跳过该群。")
+        region = self._title_region(image)
+        if current.crop(region).tobytes() != image.crop(region).tobytes():
+            raise GroupNeedsReview("确认时聊天页面发生变化，已跳过该群。")
         return self._attach(current, activity)
 
     def open_group(self, name: str) -> Image.Image:
         self._activity = ""
+        self._target = ""
         self._title = self._tools = None
         name = name.strip()
         if not name:
             raise ValueError("请填写群名。")
+        if self.manual_retry:
+            # The phone may still show the last successful group. Require a
+            # fresh manual open and recheck the screen, never reuse a frame.
+            self._wait()
+            return self._open_manually(name)
         if not self._focus():
             self._shell(
                 "am",
@@ -744,20 +784,20 @@ class Phone:
                     return self._attach(image, activity, name)
                 if activity == MAIN:
                     if not any(re.fullmatch(r".+\([1-9][0-9]*人?\)", text) for text in headings):
-                        raise RuntimeError("请先回到微信消息列表，或直接进入目标群。")
+                        raise GroupNeedsReview("请先回到微信消息列表，或直接进入目标群。")
             # Search may need two BACK actions, one to dismiss the soft keyboard.
             self._input(activity, "keyevent", "4")
             self._wait(0.6)
-        raise RuntimeError("无法回到微信消息列表。" + RETRY)
+        raise GroupNeedsReview("无法回到微信消息列表。" + RETRY)
 
     def frame(self) -> Image.Image:
         if self._title is None or not self._activity:
             raise RuntimeError("请先核对并打开目标群。")
         for attempt in range(2):
             image = self._capture(self._activity)
-            title = np.asarray(image.crop(TITLE))
+            title = np.asarray(image.crop(self._title_box))
             toolbar = np.asarray(image.crop(self._tools_box))
-            if np.mean(toolbar != self._tools) <= 0.04:
+            if np.mean(toolbar != self._tools) <= TOOL_CHANGE_LIMIT:
                 if np.array_equal(title, self._title):
                     return self._chat_area(image)
                 # A badge or title animation can change a few pixels. Confirm
@@ -768,7 +808,9 @@ class Phone:
             if not attempt:
                 self._wait(0.65)
         self._activity = ""
-        raise RuntimeError("聊天标题或工具栏已变化，已暂停采集。")
+        if np.mean(toolbar != self._tools) > TOOL_CHANGE_LIMIT:
+            raise RuntimeError("底部工具栏已变化，已暂停采集。请收起键盘或表情面板后重试。")
+        raise RuntimeError("无法再次核对当前群名，已暂停采集。请检查手机是否仍在目标群。")
 
     def swipe(self, delta: int, duration: int) -> None:
         self._wait()

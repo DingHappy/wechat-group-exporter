@@ -451,7 +451,6 @@ def write_report(
         f"采集于 {date}，共 {len(pages)} 屏。{reason.rstrip('。')}。\n"
         f"时间沿用微信的分组标记，文字与昵称由{source}识别，可能有错漏。请保留同目录的「图片」文件夹。"
     )
-    options = {"constant_memory": True, "strings_to_formulas": False, "strings_to_urls": False}
     with tempfile.TemporaryDirectory(dir=folder, prefix="整理中-") as temp:
         staging = Path(temp)
         (staging / pictures.name).mkdir()
@@ -473,49 +472,62 @@ def write_report(
                 screen.crop(CHAT_BOX).save(staging / "图片/画面.png")
             count = sum(1 for _ in _blocks(pages, notify)) if links else 0
             items = _cloud_rows(cloud_items, "图片/画面.png", links, 0, count)
-        options["tmpdir"] = temp
-        label = "未显示时间"
-        texts = 0
-        with (
-            (staging / md.name).open("w", encoding="utf-8-sig") as doc,
-            xlsxwriter.Workbook(str(staging / xlsx.name), options) as book,
-        ):
-            table = Spreadsheet(book, f"{group} · 聊天记录", context, photos=bool(links))
-            unlinked = set(links.values())
-            doc.write(f"# {_escape(group)} · 聊天记录\n\n{_escape(context)}\n\n")
-            for item, path, photo in items:
-                if item.kind == "时间":
-                    label = item.text
-                    doc.write(f"## {_escape(label)}　[时间截图]({path})\n\n")
-                    continue
-                table.append(item, label, path, photo)
-                if item.kind in ("文字", "文字及引用"):
-                    texts += 1
-                review = "　〔请核对〕" if item.review else ""
-                doc.write(
-                    f"**{_escape(item.sender)}**　{_escape(item.text)}{review}　[截图]({path})\n\n"
-                )
-                if photo:
-                    doc.write(f"[打开聊天图片]({photo})\n\n![消息 {table.count}]({photo})\n\n")
-                    unlinked.discard(photo)
-                elif (cloud_items is None and not path.startswith("图片/华数")
-                        and item.kind in ("边界片段", "图文或其他")):
-                    doc.write(f"![消息 {table.count}]({path})\n\n")
-            if not table.count:
-                with Image.open(pages[0][0]) as screen:
-                    screen.crop(CHAT_BOX).save(staging / "图片/画面.png")
-                doc.write("未识别到消息。 [查看聊天画面](图片/画面.png)\n")
-                table.sheet.write_url(
-                    3, 6, "external:图片/画面.png", table.styles[0][1], "查看画面"
-                )
-            if unlinked:
-                doc.write("## 聊天图片（请对照截图核实消息）\n\n")
-                for photo in sorted(unlinked):
-                    doc.write(f"[{Path(photo).name}]({photo})\n\n")
-            table.finish()
+        table, texts = _write_transcript(
+            staging, group=group, context=context, items=items,
+            photo_paths=set(links.values()), photos=bool(links), pages=pages,
+            inline_media=cloud_items is None,
+        )
         for destination in (pictures, md, xlsx):
             (staging / destination.name).rename(destination)
     result = {"rows": table.count, "texts": texts, "xlsx": str(xlsx), "md": str(md)}
     if photos:
         result.update(photos=len(links), attempts=len(photos.attempts), photo_note=photo_note)
     return result
+
+
+def _write_transcript(staging, *, group, context, items, photo_paths, photos,
+                      pages=None, inline_media=True):
+    """Write the same portable workbook and Markdown for captured or merged rows."""
+    options = {"constant_memory": True, "strings_to_formulas": False,
+               "strings_to_urls": False, "tmpdir": str(staging)}
+    label = "未显示时间"
+    texts = 0
+    with (
+        (staging / "聊天记录.md").open("w", encoding="utf-8-sig") as doc,
+        xlsxwriter.Workbook(str(staging / "聊天记录.xlsx"), options) as book,
+    ):
+        table = Spreadsheet(book, f"{group} · 聊天记录", context, photos=photos)
+        unlinked = set(photo_paths)
+        doc.write(f"# {_escape(group)} · 聊天记录\n\n{_escape(context)}\n\n")
+        for item, path, photo in items:
+            if item.kind == "时间":
+                label = item.text
+                suffix = f"　[时间截图]({path})" if path else ""
+                doc.write(f"## {_escape(label)}{suffix}\n\n")
+                continue
+            table.append(item, label, path, photo)
+            if item.kind in ("文字", "文字及引用"):
+                texts += 1
+            review = "　〔请核对〕" if item.review else ""
+            doc.write(
+                f"**{_escape(item.sender)}**　{_escape(item.text)}{review}　[截图]({path})\n\n"
+            )
+            if photo:
+                doc.write(f"[打开聊天图片]({photo})\n\n![消息 {table.count}]({photo})\n\n")
+                unlinked.discard(photo)
+            elif (inline_media and not path.startswith("图片/华数")
+                    and item.kind in ("边界片段", "图文或其他")):
+                doc.write(f"![消息 {table.count}]({path})\n\n")
+        if not table.count and pages:
+            with Image.open(pages[0][0]) as screen:
+                screen.crop(CHAT_BOX).save(staging / "图片/画面.png")
+            doc.write("未识别到消息。 [查看聊天画面](图片/画面.png)\n")
+            table.sheet.write_url(
+                3, 6, "external:图片/画面.png", table.styles[0][1], "查看画面"
+            )
+        if unlinked:
+            doc.write("## 聊天图片（请对照截图核实消息）\n\n")
+            for photo in sorted(unlinked):
+                doc.write(f"[{Path(photo).name}]({photo})\n\n")
+        table.finish()
+    return table, texts

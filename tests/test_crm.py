@@ -115,6 +115,61 @@ class CrmTests(unittest.TestCase):
             QTest.qWait(5)
         self.assertIsNone(host.crm_query)
 
+    def test_whole_online_row_toggles_once_including_blank_space_and_id(self):
+        crm.save("bearer", "demo-only")
+        host = Window(self.root / "groups.json")
+        self.addCleanup(host.close)
+        host.show()
+        with patch("crm.groups", return_value={"示例甲": 11, "短群": 12, "示例丙": 13}):
+            host.source_mode.click()
+            self.wait_for_groups(host)
+        host.entries["示例甲"].check.click()
+        host.entries["示例丙"].check.click()
+        self.app.processEvents()
+        middle = host.entries["短群"]
+        changes = []
+        middle.check.toggled.connect(changes.append)
+        for point in (middle.rect().center(), middle.note.geometry().center(),
+                      QPoint(4, 4), middle.check.pos() + QPoint(8, 9),
+                      middle.check.pos() + QPoint(31, 9)):
+            for checked in (True, False):
+                changes.clear()
+                QTest.mouseClick(host.windowHandle(), Qt.LeftButton, pos=middle.mapTo(host, point))
+                self.assertEqual(changes, [checked])
+                self.assertEqual(host.counter.text(), "已选 3 / 3" if checked else "已选 2 / 3")
+                self.assertEqual(middle.property("chosen"), checked)
+                self.assertEqual(host.all_button.text(), "取消全选" if checked else "全选")
+                self.assertTrue(host.start.isEnabled())
+        self.assertEqual(host.selected(), ("示例甲", "示例丙"))
+        self.net.assert_not_called()
+
+    def test_manual_row_preserves_disabled_state_drag_cancel_and_remove(self):
+        host = Window(self.root / "groups.json")
+        self.addCleanup(host.close)
+        host.show()
+        host.editor.setPlainText("模拟群")
+        host.add.click()
+        self.app.processEvents()
+        entry = host.entries["模拟群"]
+        window = host.windowHandle()
+        mid = entry.mapTo(host, entry.rect().center())
+        entry.check.setEnabled(False)
+        QTest.mouseClick(window, Qt.LeftButton, pos=mid)
+        entry.check.setEnabled(True)
+        QTest.mouseClick(window, Qt.RightButton, pos=mid)
+        QTest.mousePress(window, Qt.LeftButton, pos=mid)
+        QTest.mouseRelease(window, Qt.LeftButton, pos=mid + QPoint(0, entry.height()))
+        self.assertTrue(entry.check.isChecked())
+        QTest.mouseClick(window, Qt.LeftButton, pos=mid)
+        self.assertFalse(host.start.isEnabled())
+        QTest.keyClick(entry.check, Qt.Key_Space)
+        self.assertTrue(host.start.isEnabled())
+        changes = []
+        entry.check.toggled.connect(changes.append)
+        QTest.mouseClick(window, Qt.LeftButton, pos=entry.mapTo(host, entry.remove.geometry().center()))
+        self.assertFalse(host.entries)
+        self.assertFalse(changes)
+
     def test_save_loads_immediately_and_clear_disables_refresh(self):
         host = Window(self.root / "groups.json")
         self.addCleanup(host.close)
