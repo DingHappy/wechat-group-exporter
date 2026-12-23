@@ -201,6 +201,29 @@ def main():
             saved = Record(2, 2, "示例", 1, a.note, (), a.menu_key)
             one, two = followup_batch.entries(source, Day("示例群", day.date, 1, 2, "示例", (saved,)))
             assert one.blocked and not two.blocked and not two.review_id
+            # Re-recognizing a photo must target the original menu, even in the frozen app.
+            import hashlib
+            from PIL import Image
+            from work_orders import photo_review
+            album = path / "demo" / "图片" / "聊天图片"
+            album.mkdir(parents=True)
+            photo = album / "微信图片-0002.jpg"
+            Image.new("RGB", (48, 36), "green").save(photo)
+            rows = intake.normalize([dict(text=t, sender="示例", time="09:15")
+                                     for t in (menu, "聊天图片")])
+            data = intake.local_preview(day.group, rows)
+            data["messages"][1].update(photo=photo.name, photo_kind="餐食",
+                                       photo_sha256=hashlib.sha256(photo.read_bytes()).hexdigest())
+            photo_review.complete(data, [])
+            again = Review.create(path / "demo", data, photo_source=path / "demo")
+            again.confirm(1)
+            dialog.review = again
+            preview = FollowupDialog(dialog)
+            preview.display_day(Day(day.group, day.date, 1, 2, "示例", (saved,)))
+            choice = preview.cards[0].selection()
+            assert preview.commit.isEnabled() and "确认补传" in preview.commit.text()
+            assert choice.target == saved and not choice.addition and choice.photos == (2,)
+            preview.reject()
             host = Window(path / "window.json")
             host.setAttribute(Qt.WA_DontShowOnScreen)
             host.set_path(str(path))

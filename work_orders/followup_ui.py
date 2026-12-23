@@ -15,13 +15,14 @@ from work_orders.review_widgets import HistoryBox, ScrollList, button, divider, 
 
 
 class EntryCard:
-    def __init__(self, dialog, entry, targets):
+    def __init__(self, dialog, entry, targets, photos, *, prefer_photos):
         self.entry = entry
         self.targets = targets
         self.view, box = frame("order", (14, 12, 14, 12), 8)
         top = row(box)
         self.check = QCheckBox(entry.title)
-        self.check.setChecked(not entry.blocked and not entry.review_id)
+        selected = not entry.blocked and not entry.review_id
+        self.check.setChecked(selected and (not prefer_photos or bool(entry.photo_target)))
         self.check.setEnabled(not entry.blocked)
         top.addWidget(self.check)
         if entry.blocked:
@@ -37,7 +38,10 @@ class EntryCard:
         self.target.setMinimumWidth(142)
         self.target.setMaximumWidth(220)
         self.target.addItem("新建工单跟进")
-        if entry.kind == "工单" and targets and not (entry.blocked or entry.review_id):
+        if entry.photo_target:
+            self.target.hide()
+            top.addWidget(label(f"仅补传至跟进 #{entry.photo_target.id}", "type"))
+        elif entry.kind == "工单" and targets and not (entry.blocked or entry.review_id):
             for rec in targets:
                 self.target.addItem(f"追加至 #{rec.id}　{rec.note.splitlines()[0][:12]}")
             top.addWidget(self.target)
@@ -51,16 +55,18 @@ class EntryCard:
                         action = "仅补血压表"
                 top.addWidget(label(action, "type"))
         divider(box)
-        box.addWidget(label(entry.note, "body", True))
+        text = entry.note.splitlines()[0] if entry.photo_target else entry.note
+        box.addWidget(label(text, "body", True))
         if entry.hint:
             box.addWidget(label(entry.hint, "bad" if entry.review_id else "small", True))
         self.images = []
-        for mid in entry.photos:
+        for mid in photos:
             line = row(box, 9)
             view = picture_button(dialog, mid)
             view.setStyleSheet(f"min-height: {max(26, view.iconSize().height()+4)}px;")
             line.addWidget(view)
-            selected = QCheckBox("随记录上传" if view.isEnabled() else "本机原图不可用")
+            action = "补传照片" if entry.photo_target else "随记录上传"
+            selected = QCheckBox(action if view.isEnabled() else "本机原图不可用")
             selected.setAccessibleName(f"{entry.title} 上传消息 {mid:02d} 的图片")
             selected.setChecked(view.isEnabled() and not entry.blocked and not entry.review_id)
             selected.setVisible(not entry.blocked)
@@ -84,7 +90,8 @@ class EntryCard:
             return None
         photos = tuple(mid for mid, check, available in self.images if available and check.isChecked())
         idx = self.target.currentIndex()
-        return batch.Selection(self.entry, photos, self.targets[idx - 1] if idx > 0 else None)
+        target = self.entry.photo_target or (self.targets[idx - 1] if idx > 0 else None)
+        return batch.Selection(self.entry, photos, target)
 
 
 class FollowupDialog(QDialog):
@@ -204,15 +211,19 @@ class FollowupDialog(QDialog):
     def refresh(self):
         self.invalidate()
         date = self.date.date().toString("yyyy-MM-dd")
+
+        def preview():
+            day = batch.lookup(self.review, date)
+            return day, batch.preview_cards(self.review, day)
+
         try:
-            day = crm_ui.query(self, "正在匹配客户，核对跟进与血压表…",
-                               lambda: batch.lookup(self.review, date))
+            day, cards = crm_ui.query(self, "正在核对客户、跟进、照片与血压表…", preview)
         except crm.CrmError as exc:
             self.status.setText(str(exc))
             return
-        self.display_day(day)
+        self.display_day(day, cards)
 
-    def display_day(self, day):
+    def display_day(self, day, cards=None):
         self.day = day
         self.reload.setText("刷新")
         self.heading.setText(f"当天已有跟进  {len(day.records)}")
@@ -228,12 +239,16 @@ class FollowupDialog(QDialog):
         self.original_title.setVisible(bool(day.records))
         self.original.setPlaceholderText("当天还没有跟进记录。右侧每项将分别新建一条。")
         targets = batch.appendable(day)
-        for entry in batch.entries(self.review, day):
-            card = EntryCard(self, entry, targets)
+        if cards is None:
+            cards = batch.preview_cards(self.review, day)
+        first = next((entry.photo_target for entry, _ in cards if entry.photo_target), None)
+        for entry, photos in cards:
+            card = EntryCard(self, entry, targets, photos, prefer_photos=bool(first))
             self.cards.append(card)
             self.options.box.addWidget(card.view)
         if day.records:
-            review_id = next((c.entry.review_id for c in self.cards if c.entry.review_id), None)
+            review_id = first.id if first else next(
+                (c.entry.review_id for c in self.cards if c.entry.review_id), None)
             selected = next((i for i, rec in enumerate(day.records) if rec.id == review_id), 0)
             self.targets.setCurrentRow(selected)
         self.update_state()
@@ -286,6 +301,16 @@ class FollowupDialog(QDialog):
             return
         if errors:
             self.status.setText("请核对提示。需要修改时，返回编辑并重新确认。")
+            return
+        backfills = [s for s in choices if s.entry.photo_target]
+        if backfills:
+            if len(backfills) != len(choices):
+                self.status.setText("餐食照片需单独补传，请取消其他项目或取消补传。")
+                return
+            ids = "、".join(f"#{s.target.id}" for s in backfills)
+            self.status.setText(f"仅补传至原跟进 {ids}　·　不新建跟进，不写血压表")
+            self.commit.setText(f"确认补传 {images} 张照片")
+            self.commit.setEnabled(not self.busy)
             return
         try:
             health_sync.validate_pending(self.day.vital_times, self.day.health_rows, vitals)

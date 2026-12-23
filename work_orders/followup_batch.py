@@ -1,5 +1,5 @@
 """Derive one service record per confirmed order or measurement, across both tabs."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import re
 
 from crm import CrmError
@@ -21,6 +21,7 @@ class Entry:
     hint: str = ""
     menu_key: str = ""
     review_id: int | None = None
+    photo_target: api.Record | None = None
 
     @property
     def title(self):
@@ -35,6 +36,8 @@ class Selection:
 
     @property
     def addition(self):
+        if self.entry.photo_target:
+            return ""
         if self.target and self.entry.menu_key:
             return self.entry.note + "\n" + menu_sync.append_tag(self.entry.menu_key)
         return self.entry.note
@@ -108,10 +111,26 @@ def entries(review, day):
         note = menu.note(text)
         duplicate, possible = menu_sync.match(day, menu, text, api.new_row(day, text, [])["request_id"])
         reason = hint = ""
-        if duplicate:
-            reason = f"跟进 #{duplicate} 已有"
-        elif menu.key in menus:
+        photo_target = None
+        if menu.key in menus:
             reason = f"与工单 {menus[menu.key]:02d} 是同一条菜单，跳过"
+        elif duplicate:
+            reason = f"跟进 #{duplicate} 已有"
+            sources = tuple(i for i in sources if msgs[i-1].get("photo_kind") == "餐食"
+                            and msgs[i-1].get("photo_sha256"))
+            if sources:
+                originals = menu_sync.originals(day, menu.key)
+                if not menu.clock or len(originals) != 1:
+                    reason += "，无法唯一核对菜单来源，未补传"
+                elif originals[0] not in appendable(day):
+                    reason += "，负责人不同或含测量，未补传"
+                elif len(originals[0].photos) >= api.MAX_PHOTOS:
+                    reason += "，照片已达上限"
+                else:
+                    reason = ""
+                    photo_target = originals[0]
+                    hint = (f"原跟进 #{duplicate} 已有 {len(photo_target.photos)} 张照片。"
+                            "仅补传下方勾选的餐食照，保留原照片和备注。")
         elif possible:
             hint = (f"跟进 #{possible} 有相同内容，无法核对发送时间。"
                     "已默认跳过，另一份菜单可勾选新建。")
@@ -119,7 +138,7 @@ def entries(review, day):
             hint = "微信未显示发送时间，同一天相同的无时间菜单只保存一次。"
         menus.setdefault(menu.key, n)
         result.append(Entry("工单", n, note, sources, reason, hint=hint, menu_key=menu.key,
-                            review_id=possible if not reason else None))
+                            review_id=possible if not reason else None, photo_target=photo_target))
 
     seen = set()
     for n, v in enumerate(vitals, 1):
@@ -133,6 +152,24 @@ def entries(review, day):
             seen.add(key)
         result.append(entry)
     return result
+
+
+def preview_cards(review, day):
+    """Filter the displayed choices in the lookup worker. Submission checks them again."""
+    cards = []
+    for entry in entries(review, day):
+        photos = entry.photos
+        if entry.photo_target:
+            try:
+                photos = api.missing_photos(review, entry.photo_target, photos)
+                reason = "" if photos else "餐食照片已齐全，无需补传"
+            except CrmError as exc:
+                photos, reason = (), str(exc)
+            if reason:
+                entry = replace(entry, blocked=f"跟进 #{entry.photo_target.id}　{reason}",
+                                hint="", photo_target=None)
+        cards.append((entry, photos))
+    return cards
 
 
 def _measurement_entry(review, day, item, number):
@@ -186,6 +223,11 @@ def validate(day, selection):
     entry, photos, old = selection.entry, selection.photos, selection.target
     if entry.blocked:
         raise CrmError(entry.blocked)
+    if entry.photo_target:
+        if old != entry.photo_target or not entry.menu_key:
+            raise CrmError("补传只能保存到已匹配的原跟进。")
+        if not photos:
+            raise CrmError("请至少勾选一张待补传的餐食照片。")
     if old and (entry.kind != "工单" or old not in appendable(day)):
         raise CrmError("工单和测量必须分别保存。")
     if len(set(photos)) != len(photos) or not set(photos).issubset(entry.photos):

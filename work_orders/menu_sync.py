@@ -65,14 +65,21 @@ def append_tag(key):
     return f"〔菜单来源 {key[:20]}〕"
 
 
+def originals(day, key):
+    """Only stored source identifiers can authorize a photo-only update."""
+    tag = append_tag(key)
+    return tuple(row for row in day.records if row.request == key or tag in row.note.splitlines())
+
+
 def match(day, menu, old_note, old_request):
     """Return a definite match or an unchecked legacy candidate, never both."""
+    exact = originals(day, menu.key)
+    if exact:
+        return exact[0].id, None
     legacy = hashlib.sha256("\n".join((day.group, menu.raw, day.date)).encode()).hexdigest()
     candidate = None
     compact = _compact(old_note)
     for row in day.records:
-        if row.request == menu.key or append_tag(menu.key) in row.note.splitlines():
-            return row.id, None
         # Never match a newly stamped menu by its body alone. It could be another meal.
         sections = _NEW_HEADER.split(row.note)
         old_part = sections[0]

@@ -126,8 +126,12 @@ class Day:
 class Receipt:
     services: tuple
     health: tuple
+    added_photos: int = 0
 
     def summary(self):
+        if self.added_photos:
+            ids = "、".join(f"#{r.id}" for r in self.services)
+            return f"已补传并回查 {self.added_photos} 张餐食照片　·　原跟进 {ids}　·　未新建跟进"
         parts = []
         for label, rows in (("跟进", self.services), ("血压表", self.health)):
             if rows:
@@ -221,11 +225,14 @@ def validate(day, old, addition, count, *, menu_key=""):
         raise CrmError("请填写跟进内容或勾选测量。")
     if count + (len(old.photos) if old else 0) > MAX_PHOTOS:
         raise CrmError("含原照片最多 6 张，请减少本次勾选。")
+    if menu_key and not addition:
+        if menu_sync.originals(day, menu_key) != (old,):
+            raise CrmError("无法唯一匹配原菜单跟进，已停止补传。")
+        return old.note
     note = old.note if old else ""
     if addition:
         if menu_key:
-            tag = menu_sync.append_tag(menu_key)
-            if any(row.request == menu_key or tag in row.note.splitlines() for row in day.records):
+            if menu_sync.originals(day, menu_key):
                 raise CrmError("该条微信菜单已提交，请刷新。")
         elif not old and any(r.note.strip() == addition for r in day.records):
             raise CrmError("当天已有相同内容，请核对原跟进记录。")
@@ -252,25 +259,50 @@ def jpeg(review, mid):
         raise CrmError(f"消息 {mid:02d} 的图片已变化或不可用，请重新核对。") from None
 
 
-def check_existing(paths, digests):
+def existing_photo_digests(paths, *, strict=False):
     """Check only service photos on the chosen record, with no redirects or credentials."""
+    found = set()
     for path in paths:
         if not re.fullmatch(r"upload/service/[a-zA-Z0-9_-]+\.jpg", path):
+            if strict:
+                raise CrmError("无法核对原照片路径，已停止补传。")
             continue
         conn = http.client.HTTPSConnection(BUCKET, timeout=12)
         try:
             conn.request("GET", "/" + path)
             response = conn.getresponse()
-            if response.status == 404:
+            if response.status == 404 and not strict:
                 continue
             if response.status != 200:
                 raise ValueError
-            if hashlib.sha256(response.read(32 * 1024 * 1024 + 1)).hexdigest() in digests:
-                raise CrmError("已选照片已在这条跟进中，请取消重复照片，未上传。")
+            limit = 32 * 1024 * 1024
+            raw = response.read(limit + 1)
+            if not raw or len(raw) > limit or (strict and response.length):
+                raise ValueError
+            found.add(hashlib.sha256(raw).hexdigest())
         except (OSError, ValueError, http.client.HTTPException):
             raise CrmError("无法核对原照片，请稍后重试。") from None
         finally:
             conn.close()
+    return found
+
+
+def check_existing(paths, digests, *, strict=False):
+    if existing_photo_digests(paths, strict=strict) & digests:
+        raise CrmError("已选照片已在这条跟进中，请取消重复照片，未上传。")
+
+
+def missing_photos(review, old, sources):
+    """Compare original files and the metadata-free JPEG bytes sent by this app."""
+    seen = existing_photo_digests(old.photos, strict=True)
+    missing = []
+    for mid in sources:
+        digests = {review.data["messages"][mid - 1]["photo_sha256"],
+                   hashlib.sha256(jpeg(review, mid)).hexdigest()}
+        if not seen.intersection(digests):
+            missing.append(mid)
+        seen.update(digests)
+    return tuple(missing)
 
 
 def upload(data, cache):
@@ -349,7 +381,9 @@ def new_row(day, note, photos, *, menu_key=""):
 
 
 def _append_vars(day, old, note, photos):
-    changes = dict(note=note, photos=array(photos), updated_at=datetime.now(timezone.utc).isoformat())
+    changes = dict(photos=array(photos), updated_at=datetime.now(timezone.utc).isoformat())
+    if note != old.note:
+        changes["note"] = note
     return dict(id=old.id, lead=day.lead, owner=day.owner, date=day.date,
                 version=old.version, before=old.note, photos=array(old.photos), changes=changes)
 
@@ -415,6 +449,9 @@ def write_records(review, day, operations, cache, vitals=()):
         health.validate_pending(day.vital_times, day.health_rows, vitals)
     buffers = {}
     operations = [Change(*op) for op in operations]
+    backfills = [op for op in operations if op.menu_key and not op.note.strip()]
+    if backfills and (vitals or len(backfills) != len(operations)):
+        raise CrmError("补传照片需单独提交，请取消其他项目。")
     menu_keys = set()
     for old, addition, sources, menu_key in operations:
         note = validate(day, old, addition.strip(), len(sources), menu_key=menu_key)
@@ -443,7 +480,8 @@ def write_records(review, day, operations, cache, vitals=()):
         for old, _, sources, _ in operations:
             if old and old.photos and sources:
                 digests = {review.data["messages"][i-1]["photo_sha256"] for i in sources}
-                check_existing(old.photos, digests | {hashlib.sha256(buffers[i]).hexdigest() for i in sources})
+                digests.update(hashlib.sha256(buffers[i]).hexdigest() for i in sources)
+                check_existing(old.photos, digests, strict=bool(backfills))
         paths = {mid: upload(data, cache) for mid, data in buffers.items()}
         for (_, _, sources, _), (old, note, photos, _) in zip(operations, prepared):
             photos.extend(paths[mid] for mid in sources if paths[mid] not in photos)
@@ -463,7 +501,8 @@ def write_records(review, day, operations, cache, vitals=()):
             row = records[rid]
             if (row.note != note or row.actor != day.owner or row.photos != tuple(photos)
                     or (menu_key and not old and row.request != menu_key)
-                    or (old and row.id != old.id)):
+                    or (old and row.id != old.id)
+                    or (backfills and (row.request != old.request or row.version != old.version + 1))):
                 raise ValueError
         stored = {r.id: r for r in after.health_rows}
         if len(set(health_ids)) != len(vitals):
@@ -472,6 +511,7 @@ def write_records(review, day, operations, cache, vitals=()):
             if (stored[rid] != health.Stored(rid, value, day.owner, day.owner)
                     or any(r.id != rid and r.reading == value for r in after.health_rows)):
                 raise ValueError
-        return Receipt(tuple(records[rid] for rid in ids), tuple(stored[rid] for rid in health_ids))
+        return Receipt(tuple(records[rid] for rid in ids), tuple(stored[rid] for rid in health_ids),
+                       sum(len(op.photos) for op in backfills))
     except (KeyError, TypeError, ValueError, CrmError):
         raise CrmError(UNCERTAIN + (" 照片已上传。" if buffers else "")) from None
