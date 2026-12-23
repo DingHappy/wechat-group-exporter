@@ -1,15 +1,22 @@
 """Per-batch local review files. Changes never call a model or a service."""
+import hashlib
 import json
+import re
+import shutil
 import os
 import tempfile
 from datetime import datetime
 from pathlib import Path
+
+from work_orders.photo_review import KINDS, PHOTO, image_bytes, photo_path
+from work_orders.vitals import draft, update_summary, validate_reading
 
 FILENAME = "工单记录.json"
 PENDING = "待核实"
 CONFIRMED = "已确认"
 FIELDS = {
     "title": ("工单标题", 120, True),
+    "requester_name": ("需求提出人", 256, False),
     "service_type": ("服务类型", 80, True),
     "category": ("事项分类", 60, True),
     "time_mention": ("涉及时间", 80, False),
@@ -39,6 +46,10 @@ def validate(data):
     invalid = ValueError("工单记录不完整或格式不正确。")
     if not isinstance(data, dict) or data.get("mode") != "preview_only":
         raise invalid
+    if "service_summary" in data:
+        base = data["service_summary"]
+        if not isinstance(base, str) or not base.strip() or len(base) > 3000:
+            raise invalid
     for key, limit in (("customer_name", 240), ("summary", 3000)):
         s = data.get(key)
         if not isinstance(s, str) or not s.strip() or len(s) > limit:
@@ -52,12 +63,34 @@ def validate(data):
                 or not all(isinstance(msg.get(k), str) for k in ("text", "sender", "time"))
                 or not msg["text"].strip() or len(msg["sender"]) > 256):
             raise invalid
+        if "photo" in msg and (not isinstance(msg["photo"], str) or not PHOTO.fullmatch(msg["photo"])
+                               or not isinstance(msg.get("photo_kind"), str)
+                               or msg["photo_kind"] not in KINDS):
+            raise invalid
+        if "photo_sha256" in msg and ("photo" not in msg or not isinstance(msg["photo_sha256"], str)
+                                      or not re.fullmatch("[0-9a-f]{64}", msg["photo_sha256"])):
+            raise invalid
+    vitals = data.get("vital_signs", [])
+    if not isinstance(vitals, list) or len(vitals) > 2000:
+        raise invalid
+    for item in vitals:
+        if (not isinstance(item, dict) or type(item.get("source_id")) is not int
+                or not 1 <= item["source_id"] <= len(messages)
+                or item.get("preview_status") not in (PENDING, CONFIRMED)
+                or item.get("origin") not in ("文字", "图片", "手动")):
+            raise invalid
+        if not {"systolic_mmhg", "diastolic_mmhg", "temperature_c"} <= item.keys():
+            raise invalid
+        item.setdefault("heart_rate_bpm", None)
+        validate_reading(item)
     if sum(len(m["text"]) + len(m["time"]) for m in messages) > 60000:
         raise invalid
     seen = set()
     for order in orders:
         if not isinstance(order, dict):
             raise invalid
+        # Older batches retain only pseudonyms. Do not guess a name or rewrite the file.
+        order.setdefault("requester_name", "")
         index = order.get("index")
         if (type(index) is not int or not 1 <= index <= 500 or index in seen
                 or order.get("customer_name") != data["customer_name"]
@@ -66,11 +99,35 @@ def validate(data):
             raise invalid
         seen.add(index)
         checked_fields(order)
-        for key in ("source_ids", "context_ids"):
-            ids = order.get(key)
+        for key in ("source_ids", "context_ids", "photo_ids"):
+            ids = order.get(key, [] if key == "photo_ids" else None)
             if (not isinstance(ids, list) or len(ids) > len(messages)
                     or any(type(n) is not int or not 1 <= n <= len(messages) for n in ids)):
                 raise invalid
+        photos = order.get("photo_ids", [])
+        if (len(photos) != len(set(photos))
+                or any(not messages[i-1].get("photo_sha256") for i in photos)):
+            raise invalid
+
+
+def copy_evidence(source, destination, messages):
+    copied = set()
+    for msg in messages:
+        if not msg.get("photo_sha256") or msg["photo"] in copied:
+            continue
+        try:
+            data = image_bytes(source, msg["photo"])
+        except (ValueError, SyntaxError) as exc:
+            raise OSError("图片已移动或损坏") from exc
+        if hashlib.sha256(data).hexdigest() != msg["photo_sha256"]:
+            raise OSError("图片已变更，需要重新识别")
+        album = destination / "图片" / "聊天图片"
+        album.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (album / msg["photo"]).open("xb") as handle:
+            if os.name == "posix":
+                os.fchmod(handle.fileno(), 0o600)
+            handle.write(data)
+        copied.add(msg["photo"])
 
 
 def atomic_write(file, data):
@@ -99,7 +156,7 @@ class Review:
         self.stamp = file.stat().st_mtime_ns if file.exists() else None
 
     @classmethod
-    def create(cls, destination, data):
+    def create(cls, destination, data, *, photo_source=None):
         validate(data)
         destination = Path(destination)
         destination.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -107,9 +164,10 @@ class Review:
         directory = Path(tempfile.mkdtemp(dir=destination, prefix=prefix))
         prepared = dict(data, created_at=now())
         try:
+            copy_evidence(photo_source, directory, data["messages"])
             atomic_write(directory / FILENAME, prepared)
         except Exception:
-            directory.rmdir()
+            shutil.rmtree(directory, ignore_errors=True)
             raise
         return cls(directory / FILENAME, prepared)
 
@@ -133,12 +191,32 @@ class Review:
     def order(self, number):
         return next(o for o in self.data["orders"] if o["index"] == number)
 
-    def _save(self, orders):
+    def progress(self, number):
+        """Resolve later text replies from the original transcript, including old previews."""
+        order = self.order(number)
+        last_request = max(order["source_ids"])
+        replies = []
+        for mid in sorted(set(order["context_ids"])):
+            msg = self.data["messages"][mid - 1]
+            if (mid > last_request and not msg.get("photo")
+                    and not msg["text"].startswith(("[图片", "[图文或其他", "[边界片段"))):
+                replies.append(msg)
+        return replies
+
+    def picture(self, source_id):
+        msg = self.data["messages"][source_id - 1]
+        if msg.get("photo_sha256"):
+            return photo_path(self.file.parent, msg["photo"])
+        return None
+
+    def _save(self, orders, **changes):
         if (self.file.is_symlink() or self.file.parent.is_symlink()
                 or self.file.stat().st_mtime_ns != self.stamp):
             raise ValueError("记录已在其他位置更改，请重新打开后再操作。")
-        changed = dict(self.data, orders=orders, updated_at=now())
+        changed = dict(self.data, orders=orders, updated_at=now(), **changes)
         validate(changed)
+        if "vital_signs" in changes and "service_summary" in changed:
+            update_summary(changed)
         atomic_write(self.file, changed)
         self.data = changed
         self.stamp = self.file.stat().st_mtime_ns
@@ -148,7 +226,7 @@ class Review:
 
     def edit(self, number, fields):
         old = self.order(number)
-        values = checked_fields(fields)
+        values = checked_fields({**old, **fields})
         if all(old[k] == v for k, v in values.items()):
             return False
         updated = dict(old, **values, preview_status=PENDING, edited_at=now())
@@ -164,6 +242,47 @@ class Review:
             updated["preview_status"] = PENDING
             updated.pop("confirmed_at", None)
         self._replace(updated)
+
+    def attach(self, number, ids):
+        old = self.order(number)
+        if old.get("photo_ids", []) == ids:
+            return
+        updated = dict(old, photo_ids=ids, preview_status=PENDING, edited_at=now())
+        updated.pop("confirmed_at", None)
+        self._replace(updated)
+
+    def save_vital(self, index, source, values):
+        items = self.data.get("vital_signs", []).copy()
+        fields = ("systolic_mmhg", "diastolic_mmhg", "temperature_c", "heart_rate_bpm",
+                  "measured_at")
+        values = {k: values.get(k) for k in fields}
+        validate_reading(values)
+        if index is None:
+            items.append(draft(source, values, "手动") | values)
+        else:
+            updated = dict(items[index], **values)
+            if items[index] == updated:
+                return
+            updated.update(preview_status=PENDING, edited_at=now())
+            updated.pop("confirmed_at", None)
+            items[index] = updated
+        self._save(self.data["orders"], vital_signs=items)
+
+    def confirm_vital(self, index):
+        items = self.data["vital_signs"].copy()
+        updated = items[index].copy()
+        if updated["preview_status"] == PENDING:
+            updated.update(preview_status=CONFIRMED, confirmed_at=now())
+        else:
+            updated["preview_status"] = PENDING
+            updated.pop("confirmed_at", None)
+        items[index] = updated
+        self._save(self.data["orders"], vital_signs=items)
+
+    def delete_vital(self, index):
+        items = self.data["vital_signs"].copy()
+        items.pop(index)
+        self._save(self.data["orders"], vital_signs=items)
 
     def delete(self, number):
         orders = self.data["orders"].copy()
@@ -182,7 +301,7 @@ class Review:
         return old["index"]
 
 
-def history(destination):
+def history(destination, *, with_vitals=False):
     """Only inspect local work-order batches, never unrelated chat exports."""
     entries = []
     failures = 0
@@ -191,7 +310,11 @@ def history(destination):
             result = Review.load(path).data
             created = datetime.fromisoformat(result["created_at"]).astimezone()
             pending = sum(order["preview_status"] == PENDING for order in result["orders"])
-            entries.append((created, path, result["customer_name"], len(result["orders"]), pending))
+            entry = (created, path, result["customer_name"], len(result["orders"]), pending)
+            if with_vitals:
+                items = result.get("vital_signs", [])
+                entry += (len(items), sum(v["preview_status"] == PENDING for v in items))
+            entries.append(entry)
         except (ValueError, OSError, RecursionError, OverflowError):
             failures += 1
     return sorted(entries, reverse=True), failures

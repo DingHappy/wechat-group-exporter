@@ -32,6 +32,8 @@ def offline_test(app):
         window.add.click()
         app.processEvents()
         assert len(window.selected()) == 2
+        window.today.click()
+        assert window.today.text() == "当日" and not window.limit.isEnabled()
         window.close()
         picture = Image.new("RGB", (1156, 2510), "#ededed")
         brush = ImageDraw.Draw(picture)
@@ -85,6 +87,7 @@ def key_settings_test(app):
                 assert value not in settings.read_text(encoding="utf-8")
             again = KeyDialog(host)
             assert again.saved and again.check.isEnabled() and not again.secret.text()
+            assert again.review.data["vital_signs"][0]["heart_rate_bpm"] == 75
             again.reject()
             api_key.clear_key()
             assert not api_key.has_saved_key()
@@ -121,6 +124,7 @@ def main():
         return key_settings_test(app)
     if sys.argv[1:] == ["--test-order-preview"]:
         from ui import OrderDialog
+        from work_orders import intake
         from tempfile import TemporaryDirectory
         from openpyxl import Workbook
         with TemporaryDirectory() as tmp:
@@ -129,28 +133,37 @@ def main():
             book.active["A1"] = "示例群 · 聊天记录"
             book.active["E3"] = "消息内容"
             book.active["A4"] = 1
+            book.active["C4"] = "测试昵称"
             book.active["E4"] = "需要上门服务"
             book.save(path / "聊天记录.xlsx")
             book.close()
             dialog = OrderDialog(None, path, path)
             assert dialog.group.text() == "示例群" and dialog.generate.isEnabled()
-            dialog.unsaved = {
-                "mode": "preview_only", "customer_name": "示例群", "summary": "需要上门服务",
-                "messages": dialog.imported,
-                "orders": [dict(index=1, customer_name="示例群", title="上门", category="服务",
-                                service_type="上门服务", time_mention="", work_description="上门",
-                                follow_up="", source_ids=[1], context_ids=[], preview_status="待核实")],
-            }
+            dialog.unsaved = intake.prepare(dialog.group.text(), dialog.imported, {
+                "summary": "需要上门服务",
+                "orders": [dict(title="上门", category="服务", service_type="上门服务",
+                                description="需要上门服务", source_ids=[1], requester_message_id=1)],
+            }, {})
             dialog.save_result()
+            assert dialog.cards[1].requester.text() == "测试昵称"
             assert dialog.output and not (dialog.output / "工单预览.html").exists()
             dialog.cards[1].edit.click()
             dialog.form.controls["title"].setText("确认上门时间")
+            dialog.form.controls["requester_name"].setText("核对后昵称")
             dialog.form.save.click()
             dialog.cards[1].confirm.click()
+            from work_orders import vitals
+            value = dict(vitals.reading(110, 70, heart_rate=75),
+                         measured_at="2025-01-01T01:30:00Z")
+            dialog.review.save_vital(None, 1, value)
+            dialog.review.confirm_vital(0)
             dialog.reject()
             again = OrderDialog(None, path)
             assert again.review.order(1)["title"] == "确认上门时间"
+            assert again.review.order(1)["requester_name"] == "核对后昵称"
+            assert again.review.data["messages"][0]["sender"] == "测试昵称"
             assert again.review.order(1)["preview_status"] == "已确认"
+            assert again.review.data["vital_signs"][0]["heart_rate_bpm"] == 75
             again.reject()
             host = Window(path / "window.json")
             host.setAttribute(Qt.WA_DontShowOnScreen)
@@ -169,7 +182,30 @@ def main():
             host.order_page.back.click()
             app.processEvents()
             assert host.home.isVisible() and host.history_list.isVisible()
+            batch = path / "群聊导出_20260101_120000"
+            batch.mkdir()
+            (path / "聊天记录.xlsx").rename(batch / "聊天记录.xlsx")
+            host.exports_tab.click()
+            app.processEvents()
+            assert host.exports_list.isVisible() and len(host.exports_list.items) == 1
+            host.exports_list.items[0].click()
+            app.processEvents()
+            assert host.transcript.isVisible()
+            assert host.transcript.messages[0]["text"] == "需要上门服务"
+            host.transcript.back.click()
+            assert host.exports_list.isVisible()
             host.close()
+            menu = OrderDialog(None, path, suggested_group="示例群", menu_message={
+                "sender": "菜单发布人",
+                "text": "2月3日 周一\n炒青菜\n冬瓜汤\n主食：米饭一碗\n辅食：芋头",
+            })
+            assert menu.generate.text() == "本地生成备餐工单"
+            menu.generate.click()
+            assert menu.worker is None and len(menu.cards) == 1
+            assert menu.cards[1].requester.text() == "菜单发布人"
+            assert menu.review.order(1)["preview_status"] == "待核实"
+            assert "炒青菜、冬瓜汤" in menu.review.order(1)["work_description"]
+            menu.reject()
         return 0
     settings_dir = Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))
     settings_dir.mkdir(parents=True, exist_ok=True)

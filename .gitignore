@@ -9,6 +9,11 @@ build/
 dist/
 *.spec
 *.exe
+*.apk
+*.idsig
+*.jks
+*.keystore
+*.p12
 *.onnx
 *.whl
 self-test-error.txt
@@ -28,6 +33,8 @@ self-test-error.txt
 !checked.png
 !radio.png
 !docs/window.png
+!tests/meter_display.png
+!tests/photo_menu_labels.png
 .pages-*/
 群聊导出_*/
 微信群聊导出/

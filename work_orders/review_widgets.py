@@ -19,10 +19,20 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from work_orders.meal_requests import progress_kind
 from work_orders.review_store import CONFIRMED, FIELDS
 
 THEME = """
-QWidget#review { background: #F2F5F6; }
+QWidget#review, QDialog { background: #F2F5F6; color: #1B3032; }
+QDialog#measurement QLabel#fieldName { color: #234441; font-size: 13px; font-weight: 600; }
+QDialog#measurement QLineEdit, QDialog#measurement QComboBox {
+  background: white; color: #183533; border: 1px solid #C7D9D7; border-radius: 8px;
+  padding: 8px 10px; font-size: 13px; }
+QDialog#measurement QLineEdit { placeholder-text-color: #59706D; }
+QDialog#measurement QLineEdit:focus, QDialog#measurement QComboBox:focus {
+  border-color: #008367; }
+QDialog#measurement QComboBox:disabled { background: #E7EFEE; color: #385754; }
+QDialog#measurement QLabel#tip { background: #E1F2EE; color: #285C55; }
 QFrame#bar, QFrame#foot { background: white; border: none; }
 QFrame#bar { border-bottom: 1px solid #DDE7E6; }
 QFrame#foot { border-top: 1px solid #DDE7E6; }
@@ -45,6 +55,7 @@ QLabel#face { font-weight: 600; font-size: 13px; border-radius: 15px; }
 QLabel#bubble { background: #F1F4F5; border-radius: 9px; padding: 9px 11px;
   color: #253C40; font-size: 14px; }
 QLabel#bubble[active="true"] { background: #DBF4EA; color: #105243; }
+QFrame#updates { background: #F1F8F6; border-radius: 8px; }
 QFrame#order { background: white; border: 1px solid #D9E3E3; border-radius: 11px; }
 QFrame#order[active="true"] { border-color: #3AAB92; background: #FBFEFD; }
 QPushButton#action, QPushButton#confirm, QPushButton#revert { border-radius: 7px;
@@ -244,7 +255,7 @@ class ScrollList(QScrollArea):
             self.ensureWidgetVisible(widget, 0, 10)
 
 
-def message_view(msg, links, jump):
+def message_view(msg, links, jump, *, menu_action=None):
     view, box = frame("message", (0, 0, 0, 0), 4)
     line = row(box, 9)
     who = msg["sender"] or "消息"
@@ -259,10 +270,19 @@ def message_view(msg, links, jump):
     right.setSpacing(5)
     line.addLayout(right, 1)
     meta = row(right, 8)
-    meta.addWidget(label(who, "name"))
+    author = label(who, "name")
+    author.setToolTip(who)
+    author.setMaximumWidth(260)
+    meta.addWidget(author)
     if msg["time"]:
         meta.addWidget(label(msg["time"], "meta", True), 1)
     meta.addStretch()
+    if msg.get("review"):
+        meta.addWidget(label("请核对", "pending"))
+    if menu_action is not None:
+        meal = button("备餐工单…", partial(menu_action, msg), "ref")
+        meal.setToolTip("以这条菜单为原单，带上相邻的加饭、少盐、回复和相关餐食照片")
+        meta.addWidget(meal)
     if links:
         number, is_source = links[0]
         text = f"{'工单' if is_source else '关联'} {number:02d}"
@@ -295,11 +315,41 @@ class OrderCard(QFrame):
         desc = "   ·   ".join(s for s in (order["service_type"], order["category"],
                                        order["time_mention"]) if s)
         box.addWidget(label(desc, "type", True))
-        for key, word in (("work_description", "内容"), ("follow_up", "跟进")):
+        person = row(box, 10)
+        person.addWidget(label("需求提出人", "meta"), 0, Qt.AlignTop)
+        self.requester = label(order["requester_name"] or "待核实", "body", True)
+        self.requester.setAccessibleName("需求提出人")
+        person.addWidget(self.requester, 1)
+        menu = order["category"] == "备餐安排"
+        for key, word in (("work_description", "原始菜单" if menu else "内容"),
+                          ("follow_up", "跟进事项" if menu else "跟进")):
             if order[key]:
                 item = row(box, 10)
                 item.addWidget(label(word, "meta"), 0, Qt.AlignTop)
                 item.addWidget(label(order[key], "body", True), 1)
+        replies = panel.review.progress(n)
+        if replies:
+            updates, timeline = frame("updates", (12, 10, 12, 12), 5)
+            timeline.addWidget(label("后续进展", "type"))
+            for idx, msg in enumerate(replies):
+                if idx:
+                    divider(timeline)
+                mid = msg["id"]
+                meta = row(timeline)
+                if menu and (kind := progress_kind(msg["text"])):
+                    meta.addWidget(label(kind, "count"))
+                author = msg["sender"] or "发言人待核实"
+                meta.addWidget(label(author, "name", True), 1)
+                if msg["time"]:
+                    meta.addWidget(label(msg["time"], "meta"))
+                jump = button(f"消息 {mid:02d}", partial(
+                    panel.locate_message, n, mid, progress=True), "ref", "back")
+                jump.setAccessibleName(f"工单 {n} 后续进展 定位消息 {mid:02d}")
+                jump.setToolTip("在左侧查看这条回复")
+                meta.addWidget(jump)
+                timeline.addWidget(label(msg["text"], "body", True))
+            box.addWidget(updates)
+        panel.order_photos(box, order)
         divider(box)
         foot = row(box, 6)
         self.locate = button("定位原话", partial(panel.locate, n), "locate", "back")
@@ -339,7 +389,8 @@ class EditForm(QWidget):
         scroll.box.addLayout(form)
         self.controls = {}
         for (key, (name, limit, required)), (y, x, span) in zip(
-                FIELDS.items(), [(0, 0, 3), (2, 0, 1), (2, 1, 1), (2, 2, 1), (4, 0, 3), (6, 0, 3)]):
+                FIELDS.items(), [(0, 0, 2), (0, 2, 1), (2, 0, 1), (2, 1, 1), (2, 2, 1),
+                                 (4, 0, 3), (6, 0, 3)], strict=True):
             multiline = key in ("work_description", "follow_up")
             control = QPlainTextEdit() if multiline else QLineEdit()
             if multiline:
@@ -349,7 +400,9 @@ class EditForm(QWidget):
                 control.setMaxLength(limit * 2)
             control.setAccessibleName(name)
             control.setPlaceholderText("请输入" + name if required else "未明确可留空")
-            field = label(name + ("" if required else "  ·  选填"), "key")
+            if key == "requester_name":
+                control.setPlaceholderText("填写群昵称")
+            field = label(name + ("" if required or key == "requester_name" else "  ·  选填"), "key")
             field.setBuddy(control)
             form.addWidget(field, y, x, 1, span)
             form.addWidget(control, y + 1, x, 1, span)

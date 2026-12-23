@@ -8,6 +8,15 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
 STYLES = """
 QWidget { color: #1B3032; font-size: 14px; }
 QWidget#window { background: #F3F6F7; }
+QMessageBox { background-color: #F3F6F7; color: #1B3032; }
+QMessageBox QLabel { color: #1B3032; background: transparent; }
+QMessageBox QLabel#qt_msgbox_label { color: #123432; font-size: 16px; font-weight: 600; }
+QMessageBox QLabel#qt_msgbox_informativelabel { color: #274644; font-size: 14px; }
+QMessageBox#exportNotice QLabel#qt_msgbox_informativelabel { min-width: 356px; padding: 4px 0 8px; }
+QMessageBox QTextEdit { color: #1B3032; background-color: white;
+  border: 1px solid #CFDCDC; selection-background-color: #087E69; selection-color: white; }
+QMessageBox QPushButton:default { background: #008367; border-color: #008367; color: white; }
+QMessageBox QPushButton:default:hover { background: #006F56; }
 QFrame#panel { background: white; border: 1px solid #DFE7E7; border-radius: 14px; }
 QLabel { background: transparent; }
 QLabel#headline { font-size: 24px; font-weight: 700; color: #112F30; }
@@ -43,6 +52,9 @@ QPlainTextEdit, QLineEdit, QSpinBox {
   background: #FAFCFC; border: 1px solid #CFDCDC; border-radius: 8px; padding: 8px;
   selection-background-color: #087E69; color: #183533; }
 QLineEdit { font-size: 13px; }
+QComboBox#recognition { color: #08795F; background-color: #E6F6F1; font-size: 13px;
+  padding-left: 6px; font-weight: 600; }
+QComboBox#recognition:disabled { color: #68807E; background-color: #EDF2F2; }
 QPlainTextEdit:focus, QSpinBox:focus { border: 1px solid #009577; background: #FFFFFF; }
 QPlainTextEdit:disabled, QLineEdit:disabled, QSpinBox:disabled { color: #99AAAA; }
 QScrollArea, QWidget#list { background: transparent; border: none; }

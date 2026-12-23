@@ -24,6 +24,9 @@ check_frequent_results()
 
 
 class Simulator(Phone):
+    def _has_export_ime(self):
+        return True
+
     def _enter_full_name(self, name):
         assert self.activity == SEARCH
         assert name in self.names

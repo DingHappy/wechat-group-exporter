@@ -1,0 +1,300 @@
+"""No real UI, user media, model, account or network is needed."""
+
+import io
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import numpy as np
+from openpyxl import load_workbook
+from PIL import Image
+
+from batch import Job, run_job
+from capture import add_page, collect
+from chat_photos import (
+    GALLERY, PhotoCollector, _album, _new_file, _sample, _save_point, download,
+)
+from phone import CHAT, SIZE, Phone
+from report import Message, _cloud_rows, write_report
+from work_orders.intake import load_chat, read_transcript
+
+
+def scene(side="left", start=520, seed=7):
+    frame = Image.new("RGB", SIZE, "#ededed")
+    x, top = (182, start + 58) if side == "left" else (554, start)
+    avatar = 34 if side == "left" else 1007
+    frame.paste("blue", (avatar, start, avatar + 115, start + 115))
+    rng = np.random.default_rng(seed)
+    tile = Image.fromarray(rng.integers(0, 250, size=(105, 105, 3), dtype=np.uint8))
+    frame.paste(tile.resize((420, 420)), (x, top))
+    return frame, (x, top, x + 420, top + 420)
+
+
+def photo_bytes(thumb):
+    stream = io.BytesIO()
+    thumb.save(stream, format="JPEG", quality=93)
+    return stream.getvalue()
+
+
+class ChatPhotoTests(unittest.TestCase):
+    def setUp(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(tmp)
+        self.phone = Mock()
+        self.stop = threading.Event()
+        self.phone.stop = self.stop
+        self.phone._activity = CHAT
+        self.notify = Mock()
+        self.frame, self.box = scene()
+        self.thumb = self.frame.crop(self.box)
+        self.data = photo_bytes(self.thumb)
+        self.phone.frame.return_value = self.frame
+        self.phone.current_group.return_value = ("测试群", self.frame)
+        self.photos = PhotoCollector(self.phone, self.root, self.notify)
+        self.ocr = self.enterContext(patch("report.Recognizer"))
+        self.ocr.return_value.scan.return_value = ("测试昵称", .99)
+
+    def test_default_never_opens_media(self):
+        with patch("chat_photos.download") as fetch:
+            report = run_job(Job((), self.root, current_only=True), self.phone, self.stop, self.notify)
+            fetch.assert_not_called()
+        self.assertNotIn("photos", report)
+        self.assertFalse(list(self.root.rglob("*.jpg")))
+
+    def test_real_file_links_and_history_without_model_paths(self):
+        with patch("chat_photos.download", return_value=(self.data, "jpg")) as fetch:
+            job = Job((), self.root, current_only=True, download_photos=True)
+            report = run_job(job, self.phone, self.stop, self.notify)
+            fetch.assert_called_once()
+        self.assertEqual(report["photos"], 1)
+        path = Path(report["xlsx"])
+        photo = next(path.parent.glob("图片/聊天图片/*.jpg"))
+        self.assertEqual(photo.read_bytes(), self.data)
+        book = load_workbook(path)
+        self.addCleanup(book.close)
+        self.assertIn(".png", book.active["G4"].hyperlink.target)
+        self.assertIn(photo.name, book.active["H4"].hyperlink.target)
+        self.assertIn(photo.name, Path(report["md"]).read_text(encoding="utf-8-sig"))
+        self.assertEqual(read_transcript(path)[1][0]["photo"], photo.name)
+        self.assertNotIn("photo", load_chat(path)[1][0])
+
+    def test_right_photo_and_overlapping_screens(self):
+        pages = []
+        with patch("chat_photos.download", return_value=(self.data, "jpg")) as fetch:
+            for shift in (0, 430):
+                frame, _ = scene("right", 490 + shift)
+                add_page(frame, shift, self.root, pages)
+                self.photos.visit(frame, shift)
+            fetch.assert_called_once()
+        report = write_report(self.root / "out", "测试群", pages, "", self.notify, photos=self.photos)
+        self.assertEqual((report["rows"], report["photos"]), (1, 1))
+
+    def test_content_masked_by_day_filter_is_never_opened(self):
+        window = Mock()
+        window.observe.return_value = True
+        window.crop.return_value = None
+        with patch("chat_photos.download") as fetch, patch("capture.latest", return_value=self.frame):
+            collect(self.phone, "测试群", 0, self.root, [], self.stop, self.notify,
+                    day_filter=window, photos=self.photos)
+            fetch.assert_not_called()
+
+    def test_revisit_only_after_day_confirmed_and_thumbnail_matches(self):
+        from day_filter import DayFilter
+
+        window = DayFilter(Mock())
+        window.first = -1100
+        pages = []
+        add_page(self.frame, 0, self.root, pages)
+        # A previously unlabelled photo has scrolled off the older frame.
+        self.photos.visit(None, 1600)
+        older = Image.new("RGB", SIZE, "#ededed")
+        self.phone.frame.return_value = older
+        returned, _ = scene(start=1420)
+        with (patch("chat_photos.slide", return_value=returned),
+              patch("chat_photos.offset", return_value=-700),
+              patch("chat_photos.download", return_value=(self.data, "jpg")) as fetch):
+            self.photos.revisit(pages, window)
+            self.photos.revisit(pages, window)
+            fetch.assert_called_once()
+        self.assertEqual(list(self.photos.saved), [520 - 298])
+
+    def test_revisit_after_interrupted_alignment_requires_verified_anchor(self):
+        from day_filter import DayFilter
+
+        window = DayFilter(Mock())
+        window.first = 10
+        pages = []
+        add_page(self.frame, 0, self.root, pages)
+        with (patch("chat_photos.offset", return_value=None),
+              patch("chat_photos._realign", return_value=(self.frame, None)),
+              patch("chat_photos.download") as fetch):
+            self.photos.revisit(pages, window, reanchor=self.frame)
+            fetch.assert_not_called()
+        with patch("chat_photos.download", return_value=(self.data, "jpg")) as fetch:
+            self.photos.revisit(pages, window, reanchor=self.frame)
+            fetch.assert_called_once()
+
+    def test_revisit_cannot_open_a_different_photo_at_the_same_position(self):
+        from day_filter import DayFilter
+
+        window = DayFilter(Mock())
+        window.first = 10
+        pages = []
+        add_page(self.frame, 0, self.root, pages)
+        self.phone.frame.return_value = scene(seed=123)[0]
+        with patch("chat_photos.download") as fetch:
+            self.photos.revisit(pages, window)
+            fetch.assert_not_called()
+
+    def test_bubbles_stickers_and_partial_images_are_skipped(self):
+        with patch("chat_photos.download") as fetch:
+            for color in ("white", "#95ec69", "#ededed"):
+                image = self.frame.copy()
+                image.paste(color, self.box)
+                self.photos.visit(image)
+            partial, _ = scene(start=263)
+            self.photos.visit(partial)
+            fetch.assert_not_called()
+
+    def test_changed_thumbnail_does_not_tap(self):
+        self.phone.frame.return_value = scene(seed=12)[0]
+        self.assertIsNone(download(self.phone, self.box, self.thumb))
+        self.phone._input.assert_not_called()
+
+    def test_no_guess_when_save_label_is_ambiguous(self):
+        save = ("保 存 图 片", 50, 1980, 190, 2012)
+        self.assertIsNone(_save_point([save, save]))
+        self.assertIsNone(_save_point([("发送给朋友", *save[1:])]))
+        self.assertIsNone(_save_point([("保存图片", 10, 100, 88, 116)]))
+        self.assertEqual(_save_point([save]), save[1:])
+
+    def test_only_new_matching_bytes_from_allowed_album(self):
+        good = "/sdcard/Pictures/WeiXin/mmexport1234567891234.jpg"
+        self.phone._shell.return_value = "\n".join([good, good + ";xyz", good.replace("/Pictures", "/other")])
+        self.assertEqual(_album(self.phone), {good})
+        self.phone._shell.return_value = str(len(self.data))
+        self.phone._device.return_value = self.data
+        with patch("chat_photos._album", return_value={good}):
+            self.assertEqual(_new_file(self.phone, set(), _sample(self.thumb)), (self.data, "jpg"))
+            other, box = scene(seed=12)
+            self.assertIsNone(_new_file(self.phone, set(), _sample(other.crop(box))))
+            self.phone._device.reset_mock()
+            self.assertIsNone(_new_file(self.phone, {good}, _sample(self.thumb)))
+            self.phone._device.assert_not_called()
+
+    def test_gallery_waits_for_window_save_then_back(self):
+        viewer = Image.new("RGB", SIZE, "black")
+        viewer.paste(self.thumb.resize((1156, 1156)), (0, 677))
+        menu = viewer.copy()
+        menu.paste("white", (0, 1460, 1156, 2400))
+        self.phone._screen.side_effect = [viewer, menu, menu]
+        self.phone._focus.side_effect = ["", GALLERY, GALLERY, CHAT]
+        self.phone.lines.return_value = [
+            ("发送给朋友", 50, 1600, 170, 1640),
+            ("保存图片", 50, 1970, 180, 2014),
+            ("取消", 530, 2300, 620, 2350),
+        ]
+        self.phone._shell.return_value = str(len(self.data))
+        self.phone._device.return_value = self.data
+        with patch("chat_photos._album",
+                   side_effect=[set(), {"/sdcard/Pictures/WeiXin/mmexport1234567891234.jpg"}]):
+            result = download(self.phone, self.box, self.thumb)
+        self.assertEqual(result, (self.data, "jpg"))
+        self.phone._input.assert_any_call(GALLERY, "tap", "115", "1992")
+        self.phone._input.assert_called_with(GALLERY, "keyevent", "4")
+        self.assertEqual(self.phone.frame.call_count, 2)
+
+    def test_album_entry_written_late_is_retried_without_saving_twice(self):
+        self.phone._shell.side_effect = ["0", str(len(self.data))]
+        self.phone._device.return_value = self.data
+        new = {"/sdcard/Pictures/WeiXin/mmexport1234567891234.jpg"}
+        with patch("chat_photos._album", return_value=new):
+            result = _new_file(self.phone, set(), _sample(self.thumb), self.notify)
+        self.assertEqual(result, (self.data, "jpg"))
+        self.phone._device.assert_called_once()
+        self.notify.assert_not_called()
+
+    def test_failed_download_reports_stage_in_export_and_ui(self):
+        self.phone._focus.side_effect = [GALLERY, GALLERY, CHAT]
+        self.phone._screen.return_value = Image.new("RGB", SIZE, "black")
+        report = run_job(Job((), self.root, current_only=True, download_photos=True),
+                         self.phone, self.stop, self.notify)
+        self.assertEqual((report["photos"], report["attempts"]), (0, 1))
+        reason = "预览大图与聊天缩略图未能核对"
+        self.assertIn(reason, report["photo_note"])
+        self.assertIn(reason, Path(report["md"]).read_text(encoding="utf-8-sig"))
+        self.assertIn(reason, self.notify.call_args.args[-1])
+        self.assertTrue(list(self.root.rglob("000001.png")))
+
+    def test_empty_album_is_distinct_from_no_candidate(self):
+        self.assertIn("未识别到完整", self.photos.summary(0))
+        with patch("chat_photos._album", return_value=set()):
+            self.assertIsNone(_new_file(self.phone, set(), _sample(self.thumb), self.photos._miss))
+        self.assertIn("未发现新增照片", self.photos.summary(0))
+
+    def test_menu_fallback_never_guesses_an_ambiguous_or_unchanged_action(self):
+        from chat_photos import _windows_save_point
+
+        viewer = Image.new("RGB", SIZE, "black")
+        menu = Image.new("RGB", SIZE, "white")
+        for count in range(4):
+            menu.paste("black", (55 + count * 245, 1970, 183 + count * 245, 2014))
+        reader = Mock()
+        reader.scan.side_effect = [(label, .99) for label in ["保存图片", "编辑", "取消", "保存图片"]]
+        self.assertIsNone(_windows_save_point(menu, viewer, reader))
+        reader.scan.reset_mock()
+        self.assertIsNone(_windows_save_point(menu, menu, reader))
+        reader.scan.assert_not_called()
+        reader.scan.side_effect = [("保存图片", .99), ("编辑", .99), ("?", 0), ("?", 0)]
+        self.assertIsNone(_windows_save_point(menu, viewer, reader))
+
+    def test_export_aligned_pages_downloads_before_swipe_only_once(self):
+        current, _ = scene()
+        previous, _ = scene(start=950)
+        calls = []
+
+        def save(*_):
+            calls.append("download")
+            return self.data, "jpg"
+
+        def slide(*args, **kwargs):
+            calls.append("history")
+            return previous
+
+        with (patch("capture.latest", return_value=current),
+              patch("capture.slide", side_effect=slide),
+              patch("chat_photos.download", side_effect=save)):
+            job = Job(("模拟群",), self.root, limit=2, download_photos=True)
+            run_job(job, self.phone, self.stop, self.notify)
+        self.assertEqual(calls, ["download", "history"])
+        self.assertEqual(len(list(self.root.rglob("*.jpg"))), 1)
+        self.assertTrue(any(e.args[0] == "saved" and "2 屏" in e.args[-1]
+                            for e in self.notify.call_args_list))
+
+    def test_no_file_keeps_screenshot_and_returns_from_gallery(self):
+        self.phone._focus.return_value = GALLERY
+        with patch("chat_photos._from_viewer", return_value=None):
+            job = Job((), self.root, current_only=True, download_photos=True)
+            report = run_job(job, self.phone, self.stop, self.notify)
+        self.phone._input.assert_called_with(GALLERY, "keyevent", "4")
+        self.assertEqual((report["photos"], report["attempts"]), (0, 1))
+        self.assertTrue(list(self.root.rglob("000001.png")))
+
+    def test_unaligned_cloud_rows_are_not_assigned_photos(self):
+        item = Message("图文或其他", "我", "图片")
+        self.assertIsNone(next(_cloud_rows([item], "a", {1: "x"}, 0, 2))[2])
+        self.assertEqual(next(_cloud_rows([item], "a", {2: "x"}, 1, 1))[2], "x")
+
+    def test_rescaled_android_composer_excluded_from_chat(self):
+        phone = Phone("", Mock(), self.stop)
+        image = self.frame.copy()
+        image.info["rescaled"] = True
+        image.paste("#dddddd", (0, 2143, 1156, 2144))
+        image.paste("#f7f7f7", (0, 2144, 1156, 2310))
+        for x in (35, 1080):
+            image.paste("black", (x, 2188, x + 42, 2250))
+        with patch.object(phone, "_require"):
+            result = phone._attach(image, CHAT)
+        self.assertTrue(np.all(np.asarray(result)[2142:2278] == 237))

@@ -7,6 +7,8 @@ try {
     }
     & $python prepare_model.py
     if ($LASTEXITCODE -ne 0) { throw 'Model preparation failed' }
+    & $python tests/check_search_model.py
+    if ($LASTEXITCODE -ne 0) { throw 'Search model test failed' }
     $arguments = @(
         '--clean', '--noconfirm', '--onefile', '--windowed', '--noupx',
         '--name', 'WeChatGroupExporter', '--icon', 'icon.ico',

@@ -41,7 +41,9 @@ def render(result):
         pieces.append(f"""<article id="o{n}" data-refs="{ids}">
         <div class="bar"><div class="type"><b>{n:02d}</b>{escape(order['service_type'])}
         <i></i>{escape(order['category'])}</div><span class="status">待核实</span></div>
-        <h3>{escape(order['title'])}</h3><p>{escape(order['work_description'])}</p>
+        <h3>{escape(order['title'])}</h3>
+        <div class="when">需求提出人　{escape(order.get('requester_name') or '待核实')}</div>
+        <p>{escape(order['work_description'])}</p>
         <div class="when">{icon('time')}原话时间　{when}</div>
         <div class="follow">{icon('check')}<span><strong>跟进</strong>　{follow}</span></div>
         <a class="source" href="#m{sources[0]}">{icon('back')}<span>{quote}</span><b>查看原话 ↗</b></a>

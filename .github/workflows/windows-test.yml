@@ -1,19 +1,20 @@
 name: Windows x64 test package
 
 on:
+  workflow_dispatch:
   push:
-    branches: ['codex/windows-x64-test']
+    branches: ['codex/windows-x64-test', 'codex/desktop-*']
 
 permissions:
   contents: read
 
 concurrency:
-  group: windows-test-package
+  group: windows-test-package-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
-    if: github.repository == 'DingHappy/wechat-group-exporter'
+    if: github.event_name == 'workflow_dispatch' || github.event.repository.fork
     runs-on: windows-2022
     timeout-minutes: 20
     env:
@@ -42,6 +43,13 @@ jobs:
           python tests/check_key_settings.py
           if ($LASTEXITCODE) { throw 'Mock UI check failed' }
           python -m unittest discover -s tests -p 'test_*.py' -v
+      - name: Test photo saving with a synthetic menu and simulated Android album
+        shell: pwsh
+        run: |
+          python prepare_model.py
+          if ($LASTEXITCODE) { throw 'Model preparation failed' }
+          python tests/check_windows_photos.py
+          if ($LASTEXITCODE) { throw 'Photo save regression' }
       - name: Build one-file app
         run: ./build.ps1
       - name: Verify Windows executable and embedded features

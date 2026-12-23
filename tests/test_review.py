@@ -9,7 +9,7 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from work_orders import intake
 from work_orders.review_store import CONFIRMED, FILENAME, PENDING, Review, history
@@ -51,7 +51,11 @@ class ReviewTests(unittest.TestCase):
         file = Review.create(self.root, self.data).file
         dialog = self.panel()
         self.assertEqual(dialog.chat_count.text(), "4")
-        self.assertEqual(dialog.order_count.text(), "2")
+        self.assertEqual(dialog.orders_tab.text(), "工单  2")
+        self.assertEqual(dialog.vitals_tab.text(), "体温、血压与心率  0")
+        dialog.vitals_tab.click()
+        self.assertEqual(dialog.orders_tab.text(), "工单  2")
+        dialog.orders_tab.click()
         self.assertTrue(dialog.review_page.isVisible())
         self.assertLess(dialog.chat_list.mapTo(dialog, dialog.chat_list.rect().center()).x(),
                         dialog.order_list.mapTo(dialog, dialog.order_list.rect().center()).x())
@@ -78,9 +82,11 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(dialog.links[2], [])
             dialog.cards[2].remove.click()
             self.assertEqual(len(dialog.cards), 0)
+            self.assertEqual(dialog.orders_tab.text(), "工单  0")
             self.assertTrue(dialog.undo.isVisible())
             dialog.undo.click()
             self.assertEqual(list(dialog.cards), [2])
+            self.assertEqual(dialog.orders_tab.text(), "工单  1")
             self.assertEqual(dialog.progress.value(), 1)
             dialog.undo.click()
             self.assertEqual(list(dialog.cards), [1, 2])
@@ -97,6 +103,42 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(file.stat().st_mode & 0o777, 0o600)
         self.assertFalse((file.parent / "工单预览.html").exists())
         again.close()
+
+    def test_progress_keeps_reply_evidence_and_locates_exact_message(self):
+        data = intake.local_preview("示例群", intake.normalize([
+            {"sender": sender, "time": "09:20", "text": text}
+            for sender, text in [("小周", "明天菜做淡一些"), ("客服", "收到"),
+                                 ("客服", "明天让师傅少放点盐")]
+        ]))
+        saved = Review.create(self.root, data)
+        panel = self.panel()
+        self.assertEqual([m["id"] for m in panel.review.progress(1)], [2, 3])
+        labels = [w.text() for w in panel.cards[1].findChildren(QLabel)]
+        for value in ("后续进展", "客服", "09:20", "收到", "明天让师傅少放点盐"):
+            self.assertIn(value, labels)
+        jump = next(b for b in panel.cards[1].findChildren(QPushButton) if b.text() == "消息 03")
+        jump.click()
+        self.assertEqual(panel.last_ref, 3)
+        self.assertTrue(panel.bubbles[3][1].property("active"))
+        self.assertFalse(panel.bubbles[2][1].property("active"))
+        self.assertIn("后续进展", panel.info.text())
+        self.assertEqual(panel.links[3], [(1, False)])
+        panel.cards[1].edit.click()
+        panel.form.controls["follow_up"].setPlainText("稍后核对")
+        panel.form.save.click()
+        loaded = Review.load(saved.file)
+        self.assertEqual(loaded.progress(1), data["messages"][1:])
+        self.assertEqual(loaded.order(1)["preview_status"], PENDING)
+        panel.close()
+
+    def test_legacy_progress_only_shows_later_text_in_original_order(self):
+        self.data["messages"] += [
+            dict(id=5, text="[图文或其他] 照片", sender="甲", time=""),
+            dict(id=6, text="我会联系维修人员", sender="乙", time=""),
+        ]
+        self.data["orders"][1]["context_ids"] = [6, 1, 4, 5, 4]
+        saved = Review.create(self.root, self.data)
+        self.assertEqual([m["id"] for m in Review.load(saved.file).progress(2)], [4, 6])
 
     def test_legacy_history_and_invalid_record(self):
         legacy = intake.write_preview(self.data, self.root)
@@ -239,6 +281,49 @@ class ReviewTests(unittest.TestCase):
         host.order_page.dismiss.click()
         self.assertEqual(host.selected(), ("模拟群",))
         host.close()
+
+    def test_nickname_roundtrip_search_edit_and_reconfirm(self):
+        self.messages[1]["sender"] = "小夏"
+        self.messages[2]["sender"] = "小冬"
+        self.messages[3]["sender"] = "接单人"
+        data = intake.prepare("原客户群", self.messages, self.answer, {})
+        file = Review.create(self.root, data).file
+        panel = self.panel()
+        self.assertEqual(panel.customer.text(), "原客户群")
+        self.assertEqual(panel.cards[2].requester.text(), "小冬")
+        panel.search.setText("小冬")
+        self.assertTrue(panel.bubbles[3][1].property("active"))
+        self.assertFalse(panel.bubbles[4][1].property("active"))
+        panel.cards[2].confirm.click()
+        panel.cards[2].edit.click()
+        field = panel.form.controls["requester_name"]
+        self.assertEqual(field.text(), "小冬")
+        field.setText("冬冬")
+        panel.form.save.click()
+        panel.close()
+        again = Review.load(file)
+        self.assertEqual(again.order(2)["requester_name"], "冬冬")
+        self.assertEqual(again.order(2)["preview_status"], PENDING)
+        self.assertEqual(again.order(2)["customer_name"], "原客户群")
+        self.assertEqual(again.order(1)["requester_name"], "小夏")
+        self.assertEqual(again.data["messages"][2]["sender"], "小冬")
+
+    def test_legacy_order_does_not_guess_or_rewrite_name_on_open(self):
+        file = Review.create(self.root, self.data).file
+        original = json.loads(file.read_text(encoding="utf-8"))
+        for order in original["orders"]:
+            del order["requester_name"]
+        original["messages"][1]["sender"] = "成员1"
+        file.write_text(json.dumps(original), encoding="utf-8")
+        before = file.read_bytes()
+        panel = self.panel()
+        self.assertEqual(panel.cards[1].requester.text(), "待核实")
+        self.assertEqual(file.read_bytes(), before)
+        panel.cards[1].edit.click()
+        panel.form.controls["requester_name"].setText("补录昵称")
+        panel.form.save.click()
+        panel.close()
+        self.assertEqual(Review.load(file).order(1)["requester_name"], "补录昵称")
 
     def test_large_batch_keeps_last_source_visible(self):
         self.data["messages"] += [
