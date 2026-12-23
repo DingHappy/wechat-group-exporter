@@ -130,8 +130,12 @@ def _model_input(rows):
     for row in rows:
         name = row["sender"]
         label = aliases.setdefault(name, f"【S{len(aliases)+1}】") if name else ""
-        messages.append({"id": row["id"], "sender": label,
-                         "text": row["text"], "time": row["time"]})
+        message = {"id": row["id"], "sender": label, "text": row["text"], "time": row["time"]}
+        # Only return a classification that this gateway already produced.
+        if (row.get("photo_engine") == "deepseek"
+                and row.get("photo_kind") in ("餐食", "血压计", "体温计", "心率计")):
+            message["photo_kind"] = row["photo_kind"]
+        messages.append(message)
     return messages, {label: name for name, label in aliases.items()}
 
 
@@ -153,12 +157,17 @@ def ask(rows):
     if not key:
         raise RuntimeError("请在应用中配置华数密钥，或设置 WASU_API_KEY 环境变量。")
     messages, names = _model_input(rows)
+    rules = RULES
+    if any(row.get("photo") for row in rows):
+        rules += ("\n照片已经单独识别，photo_kind 仅表示图片类别。"
+                  "summary 只概括服务安排、反馈和实际回复，不复述读数，不评论图片是否可读，"
+                  "不写测量结果缺失。测量信息由程序按核对后的字段单独合入摘要。")
     payload = {
         "model": MODEL, "thinking": {"type": "disabled"}, "temperature": 0,
         "max_tokens": min(16384, 1024 + 230 * len(rows)),
         "response_format": {"type": "json_object"},
         "messages": [
-            {"role": "system", "content": RULES},
+            {"role": "system", "content": rules},
             {"role": "user", "content": json.dumps(messages, ensure_ascii=False)},
         ],
     }

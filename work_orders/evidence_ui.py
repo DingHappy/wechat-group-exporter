@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QFormLayout, QLineE
 
 from work_orders.photo_review import image_bytes
 from work_orders.review_store import CONFIRMED
-from work_orders.review_widgets import ScrollList, button, divider, frame, label, row
+from work_orders.review_widgets import HistoryBox, ScrollList, button, divider, frame, label, row
 from work_orders.vitals import validate_reading
 
 
@@ -156,20 +156,29 @@ def choose_photos(panel, number):
 def measurement_form(panel, index=None, source=None):
     current = panel.review.data["vital_signs"][index] if index is not None else {}
     dialog = QDialog(panel)
-    dialog.setMinimumWidth(435)
+    dialog.setObjectName("measurement")
+    dialog.setAttribute(Qt.WA_StyledBackground)
+    dialog.setMinimumWidth(480)
     dialog.setWindowTitle("核对测量值" if current else "补录测量值")
     layout = QVBoxLayout(dialog)
+    layout.setContentsMargins(20, 18, 20, 18)
     layout.setSpacing(12)
     form = QFormLayout()
-    choice = QComboBox()
-    choice.setMaximumWidth(300)
+    form.setLabelAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+    form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+    form.setHorizontalSpacing(15)
+    form.setVerticalSpacing(10)
+    choice = HistoryBox()
+    choice.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
     for msg in panel.review.data["messages"]:
-        snippet = msg.get("photo_kind") or msg["text"].replace("\n", " ")[:16]
+        snippet = msg.get("photo_kind") or msg["text"].replace("\n", " ")
+        if len(snippet) > 16:
+            snippet = snippet[:15] + "…"
         choice.addItem(f"{msg['id']:02d}  {msg['time']}  {snippet}", msg["id"])
     choice.setCurrentIndex(current.get("source_id", source or 1) - 1)
     choice.setEnabled(not current)
     choice.setAccessibleName("来源消息")
-    form.addRow("来源消息", choice)
+    form.addRow(label("来源消息", "fieldName"), choice)
     picture = label("")
     picture.setAlignment(Qt.AlignCenter)
     layout.addWidget(picture)
@@ -197,7 +206,7 @@ def measurement_form(panel, index=None, source=None):
         if current.get(key) is not None:
             field.setText(str(current[key]))
         controls[key] = field
-        form.addRow(name, field)
+        form.addRow(label(name, "fieldName"), field)
     layout.addLayout(form)
     notice = label("一次测量保存一条。请根据原图核实，未测的项目留空。", "tip", True)
     layout.addWidget(notice)

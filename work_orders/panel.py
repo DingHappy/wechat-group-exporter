@@ -29,6 +29,7 @@ from work_orders.evidence_ui import (
     approve_photos, choose_photos, measurement_form, picture_button, vital_card,
 )
 from work_orders.review_store import CONFIRMED, FILENAME, Review, history
+from work_orders.vitals import preview_line
 from work_orders.review_widgets import (
     THEME,
     EditForm,
@@ -66,13 +67,16 @@ class Generate(QThread):
 
     def run(self):
         try:
+            items = photo_review.collect(self.rows, self.folder, self.progress.emit,
+                                         approved=self.approved)
+            self.progress.emit("正在整理工单和测量摘要…" if self.local else
+                               f"正在用华数总结 {len(self.rows)} 条消息并提取工单…")
             if self.local:
                 result = intake.local_preview(self.group, self.rows)
             else:
                 answer, meta = intake.ask(self.rows)
                 result = intake.prepare(self.group, self.rows, answer, meta)
-            self.result = photo_review.analyze(result, self.folder, self.progress.emit,
-                                               approved=self.approved)
+            self.result = photo_review.complete(result, items)
             if self.menu_only:
                 self.result = photo_review.only_menu(self.result)
             if self.online and self.result.get("vital_signs"):
@@ -517,8 +521,8 @@ class OrderDialog(QWidget):
         self.worker.progress.connect(self.info.setText)
         self.worker.finished.connect(self.done_generating)
         self.update_buttons()
-        self.info.setText("正在本机提取助餐需求、回复、图片和测量值…" if local else
-                          f"正在总结 {len(rows)} 条消息并提取工单…")
+        self.info.setText("正在核对图片和测量值…" if any(r.get("photo") for r in rows) else
+                          "正在整理聊天记录…")
         self.worker.start()
 
     def done_generating(self):
@@ -553,6 +557,12 @@ class OrderDialog(QWidget):
         self.history_box.setCurrentIndex(self.history_box.findData(str(item.file)))
         self.display(item)
 
+    def refresh_summary(self):
+        data = self.review.data
+        self.summary.setText(preview_line(data))
+        self.summary.setToolTip(data["summary"])
+        self.more.setVisible(self.summary.text() != data["summary"])
+
     def display(self, item):
         self.review = item
         self.output = item.file.parent
@@ -560,11 +570,7 @@ class OrderDialog(QWidget):
         self.customer.setText(item.data["customer_name"] if len(item.data["customer_name"]) <= 42
                               else item.data["customer_name"][:39] + "…")
         self.customer.setToolTip(item.data["customer_name"])
-        text = item.data["summary"]
-        self.summary.setText(text if len(text) < 112 and text.count("\n") <= 1
-                             else text.replace("\n", " ")[:100] + "…")
-        self.summary.setToolTip(text)
-        self.more.setVisible(self.summary.text() != text)
+        self.refresh_summary()
         self.history_box.setToolTip("本机识别时间  ·  " + self.history_box.currentText())
         self.focused = self.last_ref = None
         self.search.clear()
@@ -672,6 +678,7 @@ class OrderDialog(QWidget):
         self.set_mode(False)
 
     def show_vitals(self):
+        self.refresh_summary()
         self.set_mode(True)
         self.update_buttons()
         index = self.history_box.currentIndex()

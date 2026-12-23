@@ -23,7 +23,16 @@ from work_orders.meal_requests import progress_kind
 from work_orders.review_store import CONFIRMED, FIELDS
 
 THEME = """
-QWidget#review { background: #F2F5F6; }
+QWidget#review, QDialog { background: #F2F5F6; color: #1B3032; }
+QDialog#measurement QLabel#fieldName { color: #234441; font-size: 13px; font-weight: 600; }
+QDialog#measurement QLineEdit, QDialog#measurement QComboBox {
+  background: white; color: #183533; border: 1px solid #C7D9D7; border-radius: 8px;
+  padding: 8px 10px; font-size: 13px; }
+QDialog#measurement QLineEdit { placeholder-text-color: #59706D; }
+QDialog#measurement QLineEdit:focus, QDialog#measurement QComboBox:focus {
+  border-color: #008367; }
+QDialog#measurement QComboBox:disabled { background: #E7EFEE; color: #385754; }
+QDialog#measurement QLabel#tip { background: #E1F2EE; color: #285C55; }
 QFrame#bar, QFrame#foot { background: white; border: none; }
 QFrame#bar { border-bottom: 1px solid #DDE7E6; }
 QFrame#foot { border-top: 1px solid #DDE7E6; }

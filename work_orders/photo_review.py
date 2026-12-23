@@ -13,7 +13,9 @@ from local_ocr import LocalOCR
 from work_orders import wasu_photos
 from work_orders.meal_requests import menu_changes
 from work_orders.menu import menu_entry
-from work_orders.vitals import draft, from_message, reading, valid_heart_rate, valid_pressure
+from work_orders.vitals import (
+    draft, from_message, reading, update_summary, valid_heart_rate, valid_pressure,
+)
 
 PHOTO = re.compile(r"微信图片-[0-9]{4,9}\.(?:jpg|png|webp)")
 DEVICES = {"血压计", "体温计", "心率计"}
@@ -214,6 +216,7 @@ def only_menu(result):
         order[field] = [mapping[mid] for mid in order[field]]
     result.update(orders=[order], messages=messages, vital_signs=[],
                   summary="所选菜单及相关进展、餐食照片，请对照原话核实。")
+    result.pop("service_summary", None)
     return result
 
 
@@ -235,9 +238,8 @@ def _link_photos(result):
             matches[0]["photo_ids"].append(row["id"])
 
 
-def analyze(result, folder, notify=lambda _: None, *, approved=None):
+def collect(rows, folder, notify=lambda _: None, *, approved=None):
     """Send only explicitly approved photo hashes. Unselected photos stay local."""
-    rows = result["messages"]
     approved = approved or {}
     cloud_results = {}
     offline = False
@@ -287,6 +289,18 @@ def analyze(result, folder, notify=lambda _: None, *, approved=None):
             row["photo_kind"] = kind
             if values:
                 items.append(draft(number, values, "图片"))
+    return items
+
+
+def complete(result, items):
+    """Associate evidence and add the readings once all photos have been processed."""
     result["vital_signs"] = items
     _link_photos(result)
+    if result.get("summary"):
+        update_summary(result)
     return result
+
+
+def analyze(result, folder, notify=lambda _: None, *, approved=None):
+    items = collect(result["messages"], folder, notify, approved=approved)
+    return complete(result, items)

@@ -77,6 +77,59 @@ def draft(source_id, values, origin):
                 measured_at=None, preview_status="待核实")
 
 
+def _measurement_line(item, messages):
+    """Render validated readings without inferring a measurement time from WeChat."""
+    source = messages[item["source_id"] - 1]
+    if item.get("measured_at"):
+        when = "实测 " + datetime.fromisoformat(item["measured_at"]).strftime("%m月%d日 %H:%M")
+    elif source["time"] and len(source["time"]) <= 32:
+        when = "微信消息 " + source["time"]
+    else:
+        when = f"消息 {item['source_id']:02d}"
+    fields = []
+    if item["systolic_mmhg"] is not None and item["diastolic_mmhg"] is not None:
+        fields.append(f"血压 {item['systolic_mmhg']}/{item['diastolic_mmhg']} mmHg")
+    if item.get("heart_rate_bpm") is not None:
+        fields.append(f"心率 {item['heart_rate_bpm']} 次/分")
+    if item["temperature_c"] is not None:
+        fields.append(f"体温 {item['temperature_c']} ℃")
+    return f"{when} · {'，'.join(fields)}（{item['preview_status']}）"
+
+
+def update_summary(data):
+    """Keep the service narrative separate so edits cannot leave stale readings."""
+    base = data.setdefault("service_summary", data["summary"])
+    items = data.get("vital_signs", [])
+    if not items:
+        data["summary"] = base
+        return
+    lines = [base if len(base) <= 2400 else base[:2399] + "…"]
+    length = len(lines[0])
+    for i, item in enumerate(items):
+        line = _measurement_line(item, data["messages"])
+        if length + 1 + len(line) > 2960:
+            lines.append(f"另有 {len(items) - i} 次测量，详见测量列表。")
+            break
+        lines.append(line)
+        length += len(line) + 1
+    data["summary"] = "\n".join(lines)
+
+
+def preview_line(data):
+    """Keep a complete reading visible even when the service text needs collapsing."""
+    text = data["summary"]
+    if len(text) <= 108 and text.count("\n") <= 1:
+        return text
+    items = data.get("vital_signs", [])
+    if not items or not data.get("service_summary"):
+        return text.replace("\n", " ")[:100] + "…"
+    service = " ".join(data["service_summary"].split())
+    visible = service if len(service) <= 50 else service[:49] + "…"
+    first = _measurement_line(items[0], data["messages"])
+    extra = f" 等 {len(items)} 次测量" if len(items) > 1 else ""
+    return f"{visible}\n{first}{extra}"
+
+
 def validate_reading(item):
     high, low, temp = (item.get(k) for k in ("systolic_mmhg", "diastolic_mmhg", "temperature_c"))
     rate = item.get("heart_rate_bpm")

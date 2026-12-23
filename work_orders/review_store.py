@@ -9,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from work_orders.photo_review import KINDS, PHOTO, image_bytes, photo_path
-from work_orders.vitals import draft, validate_reading
+from work_orders.vitals import draft, update_summary, validate_reading
 
 FILENAME = "工单记录.json"
 PENDING = "待核实"
@@ -46,6 +46,10 @@ def validate(data):
     invalid = ValueError("工单记录不完整或格式不正确。")
     if not isinstance(data, dict) or data.get("mode") != "preview_only":
         raise invalid
+    if "service_summary" in data:
+        base = data["service_summary"]
+        if not isinstance(base, str) or not base.strip() or len(base) > 3000:
+            raise invalid
     for key, limit in (("customer_name", 240), ("summary", 3000)):
         s = data.get(key)
         if not isinstance(s, str) or not s.strip() or len(s) > limit:
@@ -211,6 +215,8 @@ class Review:
             raise ValueError("记录已在其他位置更改，请重新打开后再操作。")
         changed = dict(self.data, orders=orders, updated_at=now(), **changes)
         validate(changed)
+        if "vital_signs" in changes and "service_summary" in changed:
+            update_summary(changed)
         atomic_write(self.file, changed)
         self.data = changed
         self.stamp = self.file.stat().st_mtime_ns

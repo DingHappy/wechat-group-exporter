@@ -18,7 +18,7 @@ from PySide6.QtWidgets import QApplication, QCheckBox
 from work_orders import intake, photo_review, wasu_photos
 from work_orders.panel import Generate, OrderDialog
 from work_orders.review_store import Review
-from work_orders.vitals import reading
+from work_orders.vitals import preview_line, reading
 
 
 def reply(kind, values=None, finish="stop"):
@@ -64,6 +64,54 @@ class PaidPhotoTests(unittest.TestCase):
         worker.run()
         self.assertFalse(worker.error)
         return worker.result
+
+    def test_photo_results_precede_summary_and_values_follow_edits(self):
+        values = reading(128, 76, heart_rate=82)
+        self.api.side_effect = [reply("餐食"), reply("血压计", values)]
+        answer, meta = self.chat.return_value
+
+        def summarize(rows):
+            self.assertEqual(self.api.call_count, 2)
+            wire, _ = intake._model_input(rows)
+            self.assertEqual([r["photo_kind"] for r in wire[1:]], ["餐食", "血压计"])
+            self.assertNotIn("photo_sha256", str(wire))
+            self.assertNotIn("heart_rate_bpm", str(wire))
+            return dict(answer, summary="已安排备餐。" * 30), meta
+
+        self.chat.side_effect = summarize
+        data = self.generate(self.approved)
+        self.chat.assert_called_once()
+        self.assertIn("血压 128/76 mmHg，心率 82 次/分", preview_line(data))
+        self.assertIn("微信消息 08:10", data["summary"])
+        self.assertNotIn("体温", data["summary"])
+        review = Review.create(self.root, data, photo_source=self.root)
+        review.confirm_vital(0)
+        self.assertIn("已确认", review.data["summary"])
+        review.save_vital(0, 3, reading(126, 75, heart_rate=79))
+        saved = Review.load(review.file)
+        self.assertNotIn("128/76", saved.data["summary"])
+        self.assertEqual(saved.data["summary"].count("心率 79 次/分"), 1)
+        self.assertIn("待核实", saved.data["summary"])
+        saved.delete_vital(0)
+        self.assertEqual(saved.data["summary"], saved.data["service_summary"])
+        self.assertEqual(self.api.call_count, 2)
+
+    def test_private_readings_are_in_local_summary_only(self):
+        self.local.side_effect = [("血压计", reading(127, 71)), ("体温计", reading(temperature=36.7))]
+        data = self.generate({})
+        wire, _ = intake._model_input(data["messages"])
+        self.assertFalse(any("photo_kind" in m for m in wire))
+        self.assertNotIn("127", str(wire))
+        self.assertIn("血压 127/71 mmHg", data["summary"])
+        self.assertIn("体温 36.7 ℃", data["summary"])
+        self.assertNotIn("心率", data["summary"])
+        self.api.assert_not_called()
+
+    def test_unreadable_monitor_has_no_invented_measurement(self):
+        self.api.side_effect = [reply("餐食"), reply("血压计")]
+        data = self.generate(self.approved)
+        self.assertFalse(data["vital_signs"])
+        self.assertEqual(data["summary"], "示例摘要")
 
     def test_meal_and_monitor_use_separate_photos_and_reopen_unconfirmed(self):
         values = reading(128, 76, heart_rate=82)
