@@ -12,5 +12,6 @@ dest="${DIST_DIR:-dist}"
     --exclude-module matplotlib --exclude-module pandas --exclude-module scipy \
     main.py
 "$dest/WeChatGroupExporter.app/Contents/MacOS/WeChatGroupExporter" --self-test
+"$dest/WeChatGroupExporter.app/Contents/MacOS/WeChatGroupExporter" --test-key-settings
 "$dest/WeChatGroupExporter.app/Contents/MacOS/WeChatGroupExporter" --test-order-preview
 echo "自检通过。可以在 Finder 中打开 $dest/WeChatGroupExporter.app。"

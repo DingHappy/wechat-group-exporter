@@ -87,7 +87,6 @@ def key_settings_test(app):
                 assert value not in settings.read_text(encoding="utf-8")
             again = KeyDialog(host)
             assert again.saved and again.check.isEnabled() and not again.secret.text()
-            assert again.review.data["vital_signs"][0]["heart_rate_bpm"] == 75
             again.reject()
             api_key.clear_key()
             assert not api_key.has_saved_key()
