@@ -151,6 +151,43 @@ class MenuPhotoBackfillTest(TestCase):
         later, = batch.entries(self.review("blue", clock="18:10"), day)
         self.assertFalse(later.blocked or later.photo_target)
 
+    def test_batch_backfill_and_new_measurement_same_customer(self):
+        review = self.review("blue")
+        review.save_vital(None, 1, reading(118, 72, heart_rate=80))
+        review.confirm_vital(0)
+        at = batch.health.source_time(self.day.date, "09:15")
+        day = replace(self.day, vital_times=(at,))
+        order, vital = batch.entries(review, day)
+        choices = [batch.Selection(order, (2,), self.old), batch.Selection(vital, ())]
+        updated = replace(self.old, photos=(NEW,), version=3)
+        created = api.Record(57, 7, "测试", 1, vital.note, (), "new")
+        health = batch.health.Stored(42, vital.vital, 7, 7)
+        after = replace(day, records=(self.other, updated, created), health_rows=(health,))
+        perms = {"__schema": {"mutationType": {"fields": [
+            {"name": "update_auth_crm_service_records"},
+            {"name": "insert_auth_crm_service_records_one"},
+            {"name": "insert_auth_crm_lead_vital_signs_one"},
+        ]}}}
+        result = {"row0": {"returning": [{"id": 55}]}, "row1": {"id": 57}, "health0": {"id": 42}}
+        with (patch.object(api, "lookup", side_effect=[day, day, after]),
+              patch.object(api, "graphql", side_effect=[perms, result]) as graph,
+              patch.object(api, "upload", return_value=NEW) as upload):
+            receipt = batch.submit(review, day, choices, {})
+        upload.assert_called_once()
+        self.assertEqual(graph.call_count, 2)
+        query, variables = graph.call_args.args
+        self.assertIn("update_auth_crm_service_records", query)
+        self.assertEqual(variables["filter0"]["id"], {"_eq": 55})
+        self.assertEqual(set(variables["changes0"]), {"photos", "updated_at"})
+        self.assertEqual(variables["entry1"]["note"], vital.note)
+        self.assertEqual(variables["vital0"]["systolic_mmhg"], 118)
+        self.assertEqual(receipt.photo_targets, (55,))
+        self.assertEqual(receipt.health, (health,))
+        self.assertIn("原跟进 #55", receipt.summary())
+        self.assertIn("跟进 1 条 #57", receipt.summary())
+        self.assertIn("血压表 1 条 #42", receipt.summary())
+        self.assertNotIn("未新建", receipt.summary())
+
     def test_unavailable_existing_photos_block_update(self):
         review = self.review("green")
         for path in (OLD, "https://invalid.example/photo.jpg"):

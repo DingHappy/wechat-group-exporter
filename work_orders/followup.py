@@ -128,17 +128,21 @@ class Receipt:
     services: tuple
     health: tuple
     added_photos: int = 0
+    photo_targets: tuple = ()
 
     def summary(self):
-        if self.added_photos:
-            ids = "、".join(f"#{r.id}" for r in self.services)
-            return f"已补传并回查 {self.added_photos} 张餐食照片　·　原跟进 {ids}　·　未新建跟进"
         parts = []
-        for label, rows in (("跟进", self.services), ("血压表", self.health)):
+        if self.added_photos:
+            ids = "、".join(f"#{rid}" for rid in self.photo_targets)
+            parts.append(f"已补传并回查 {self.added_photos} 张餐食照片　·　原跟进 {ids}")
+        others = tuple(row for row in self.services if row.id not in self.photo_targets)
+        if self.added_photos and not others and not self.health:
+            return parts[0] + "　·　未新建跟进"
+        for label, rows in (("跟进", others), ("血压表", self.health)):
             if rows:
                 ids = "、".join(f"#{r.id}" for r in rows[:4])
                 parts.append(f"{label} {len(rows)} 条 {ids}" + (" 等" if len(rows) > 4 else ""))
-        return "已回查核对　" + "　·　".join(parts)
+        return ("" if self.added_photos else "已回查核对　") + "　·　".join(parts)
 
 
 def graphql(query, variables, *, writing=False):
@@ -450,13 +454,15 @@ def write_records(review, day, operations, cache, vitals=()):
         health.validate_pending(day.vital_times, day.health_rows, vitals)
     buffers = {}
     operations = [Change(*op) for op in operations]
-    backfills = [op for op in operations if op.menu_key and not op.note.strip()]
-    if backfills and (vitals or len(backfills) != len(operations)):
-        raise CrmError("补传照片需单独提交，请取消其他项目。")
+    # A photo-only update must keep its original record and note. Scope its
+    # stricter checks to that target, never to a new order in the same batch.
+    backfills = {}
     menu_keys = set()
     for old, addition, sources, menu_key in operations:
         note = validate(day, old, addition.strip(), len(sources), menu_key=menu_key)
         if menu_key:
+            if not addition.strip():
+                backfills[old.id] = len(sources)
             if menu_key in menu_keys:
                 raise CrmError("同一条微信菜单只能提交一次。")
             menu_keys.add(menu_key)
@@ -482,7 +488,7 @@ def write_records(review, day, operations, cache, vitals=()):
             if old and old.photos and sources:
                 digests = {review.data["messages"][i-1]["photo_sha256"] for i in sources}
                 digests.update(hashlib.sha256(buffers[i]).hexdigest() for i in sources)
-                check_existing(old.photos, digests, strict=bool(backfills))
+                check_existing(old.photos, digests, strict=old.id in backfills)
         paths = {mid: upload(data, cache) for mid, data in buffers.items()}
         for (_, _, sources, _), (old, note, photos, _) in zip(operations, prepared):
             photos.extend(paths[mid] for mid in sources if paths[mid] not in photos)
@@ -503,7 +509,8 @@ def write_records(review, day, operations, cache, vitals=()):
             if (row.note != note or row.actor != day.owner or row.photos != tuple(photos)
                     or (menu_key and not old and row.request != menu_key)
                     or (old and row.id != old.id)
-                    or (backfills and (row.request != old.request or row.version != old.version + 1))):
+                    or (old and old.id in backfills and (
+                        row.request != old.request or row.version != old.version + 1))):
                 raise ValueError
         stored = {r.id: r for r in after.health_rows}
         if len(set(health_ids)) != len(vitals):
@@ -513,6 +520,6 @@ def write_records(review, day, operations, cache, vitals=()):
                     or any(r.id != rid and r.reading == value for r in after.health_rows)):
                 raise ValueError
         return Receipt(tuple(records[rid] for rid in ids), tuple(stored[rid] for rid in health_ids),
-                       sum(len(op.photos) for op in backfills))
+                       sum(backfills.values()), tuple(backfills))
     except (KeyError, TypeError, ValueError, CrmError):
         raise CrmError(UNCERTAIN + (" 照片已上传。" if buffers else "")) from None

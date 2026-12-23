@@ -1,6 +1,7 @@
 """Cross-client review and submission boundaries. All network calls are stubbed."""
 
 import os
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -285,6 +286,53 @@ class MultiReviewTests(TestCase):
 
     def lookup(self, group, date, *, vital_times):
         return api.Day(group, date, 10 + self.names.index(group), 9, "测试", (), vital_times)
+
+    def test_photo_backfill_and_different_customer_create_share_one_confirmation(self):
+        g = self.groups[0]
+        self.add_photos(g, "green")
+        book = openpyxl.load_workbook(g.path)
+        book.active["E4"] = "4月1日\n西红柿炒蛋\n炒青菜\n主食：米饭一份\n辅食：红薯"
+        book.save(g.path)
+        book.close()
+        g.open(g.path, {})
+        with patch("work_orders.photo_review.recognize", return_value=("餐食", None)):
+            w = self.review()
+        w.confirm([(0, 0), (1, 0)])
+        first = self.lookup(g.name, g.day, vital_times=())
+        entry, = fb.entries(g.review, first)
+        self.assertEqual(entry.photos, (2,))
+        old = api.Record(55, first.owner, first.name, 2, entry.note, (), entry.menu_key)
+
+        def lookup(group, date, *, vital_times):
+            if group == first.group:
+                return replace(first, records=(old,))
+            return self.lookup(group, date, vital_times=vital_times)
+
+        with patch.object(api, "lookup", side_effect=lookup), patch.object(fb, "submit") as submit:
+            w.preview()
+            self.assertTrue(w.commit.isEnabled(), w.message.text())
+            self.assertIn("原跟进补传 1 张", w.message.text())
+            self.assertIn("新建跟进 1 条", w.message.text())
+            self.assertIn("血压表 1 条", w.message.text())
+            self.assertEqual(w.commit.text(), "确认提交（2 项）")
+            w.cards[1][0].check.click()
+            self.assertEqual(w.commit.text(), "确认补传（1 张）")
+            w.cards[1][0].check.click()
+            w.cards[0][0].images[0][1].click()
+            self.assertFalse(w.commit.isEnabled())
+            w.cards[0][0].images[0][1].click()
+            self.assertTrue(w.commit.isEnabled())
+            submit.assert_not_called()
+            submit.side_effect = [Mock(summary=lambda: "已补传"), crm.CrmError("失败")]
+            w.commit.click()
+            w.submit()
+        self.assertEqual(submit.call_count, 2)
+        update, create = [call.args[2][0] for call in submit.call_args_list]
+        self.assertEqual((update.target, update.addition, update.photos), (old, "", (2,)))
+        self.assertIsNone(create.target)
+        self.assertEqual(create.entry.vital.high, 118)
+        self.assertEqual(w.items("已提交"), [(0, 0)])
+        self.assertEqual(w.items("已确认"), [(1, 0)])
 
     def test_preview_only_and_per_customer_receipts(self):
         w = self.review()

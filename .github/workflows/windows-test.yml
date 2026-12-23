@@ -62,7 +62,11 @@ jobs:
           python tests/check_windows_photos.py
           if ($LASTEXITCODE) { throw 'Photo save regression' }
       - name: Build one-file app
-        run: ./build.ps1
+        run: |
+          $env:JAVA_HOME = $env:JAVA_HOME_17_X64
+          $env:Path = "$env:JAVA_HOME\bin;$env:Path"
+          java -version
+          ./build.ps1
       - name: Verify Windows executable and embedded features
         shell: pwsh
         run: |

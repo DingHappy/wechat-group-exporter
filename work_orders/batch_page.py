@@ -1310,23 +1310,32 @@ class BatchPage(QDialog):
                 errors.append(f"{day.group}　{exc}")
             selected[i] = choices
         all_choices = [s for choices in selected.values() for s in choices]
-        adds = sum(bool(s.entry.photo_target) for s in all_choices)
-        if 0 < adds < len(all_choices):
-            errors.append("补传照片需与其他提交分开，请调整勾选。")
+        backfills = [s for s in all_choices if s.entry.photo_target]
         count = len(all_choices)
         photos = sum(len(s.photos) for s in all_choices)
+        extra = sum(len(s.photos) for s in backfills)
         self.send_plan = selected
-        self.commit.setText(f"确认提交（{count}）" if not adds else f"确认补传（{photos} 张）")
-        self.commit.setEnabled(bool(count) and not errors)
+        if count and len(backfills) == count:
+            self.commit.setText(f"确认补传（{extra} 张）")
+        else:
+            self.commit.setText(f"确认提交（{count} 项）")
+        self.commit.setEnabled(bool(count) and not errors and not self.submitting)
+        actions = [f"{len(selected)} 位客户"]
+        creates = sum(s.entry.needs_service and not s.target for s in all_choices)
+        appends = sum(s.target is not None and s.entry.photo_target is None for s in all_choices)
+        health = sum(len(fb.pending(v)) for v in selected.values())
+        if creates:
+            actions.append(f"新建跟进 {creates} 条")
+        if appends:
+            actions.append(f"追加跟进 {appends} 条")
+        if health:
+            actions.append(f"血压表 {health} 条")
+        if photos > extra:
+            actions.append(f"随记录上传 {photos - extra} 张")
+        if extra:
+            actions.append(f"原跟进补传 {extra} 张")
         self.message.setText(
-            errors[0]
-            if errors
-            else (
-                f"{len(selected)} 位客户　跟进 {sum(s.entry.needs_service for s in all_choices)} 条　"
-                f"血压表 {sum(len(fb.pending(v)) for v in selected.values())} 条　照片 {photos} 张"
-                if count
-                else "没有可提交的勾选项，请查看各组提示。"
-            )
+            errors[0] if errors else "　".join(actions) if count else "没有可提交的勾选项，请查看各组提示。"
         )
         self.notice.setText(
             "照片上传后，持有直链的人无需登录即可查看。"
