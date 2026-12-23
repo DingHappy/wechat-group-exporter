@@ -15,12 +15,12 @@ MODEL_SHA256 = "48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b
 MEMBER = "rapidocr_onnxruntime/models/ch_PP-OCRv4_rec_infer.onnx"
 
 
-def prepare():
-    if MODEL.is_file():
-        if hashlib.sha256(MODEL.read_bytes()).hexdigest() == MODEL_SHA256:
+def prepare(model=MODEL, member=MEMBER, expected=MODEL_SHA256):
+    if model.is_file():
+        if hashlib.sha256(model.read_bytes()).hexdigest() == expected:
             print("本地中文识别模型已就绪。")
             return
-        raise RuntimeError("已有 rec.onnx 与预期版本不一致，请先移走原文件。")
+        raise RuntimeError(f"已有 {model.name} 与预期版本不一致，请先移走原文件。")
     with TemporaryDirectory(dir=BASE) as temp:
         subprocess.run(
             [
@@ -41,12 +41,13 @@ def prepare():
         if hashlib.sha256(wheel.read_bytes()).hexdigest() != WHEEL_SHA256:
             raise RuntimeError("RapidOCR 安装包的 SHA-256 校验失败。")
         with ZipFile(wheel) as archive:
-            data = archive.read(MEMBER)
-        if hashlib.sha256(data).hexdigest() != MODEL_SHA256:
+            data = archive.read(member)
+        if hashlib.sha256(data).hexdigest() != expected:
             raise RuntimeError("识别模型的 SHA-256 校验失败。")
-        staged = Path(temp) / MODEL.name
+        staged = Path(temp) / model.name
         staged.write_bytes(data)
-        staged.replace(MODEL)
+        model.parent.mkdir(parents=True, exist_ok=True)
+        staged.replace(model)
     print("已准备好本地中文识别模型。")
 
 

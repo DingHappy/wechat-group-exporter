@@ -33,6 +33,12 @@ def split_names(text):
 
 
 def adb_location():
+    if os.name == "nt":
+        from windows_runtime import bundled_adb
+
+        bundled = bundled_adb()
+        if bundled:
+            return bundled
     executable = "adb.exe" if os.name == "nt" else "adb"
     candidates = [shutil.which(executable)]
     for var in ("ANDROID_SDK_ROOT", "ANDROID_HOME"):

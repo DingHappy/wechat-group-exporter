@@ -110,11 +110,13 @@ python3.12 -m venv .venv
 
 ## Windows 快速开始
 
-准备 Windows 10 或 11 x64、Python 3.12 x64、Windows 简体中文 OCR 组件以及 [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools)。将 `adb.exe` 所在目录加入 PATH，或设置 `ANDROID_SDK_ROOT` 指向 SDK 根目录。
+Windows 10/11 x64 测试版双击 EXE 即可启动。已内置 Python、桌面界面、导出库、ADB、中文识别和文字定位模型，无需另装 Windows 中文 OCR、配置 PATH 或首次联网下载组件。首次检测设备时会将 ADB 与许可文件写入当前用户的 `%LOCALAPPDATA%\WeChatGroupExporter\platform-tools`，不会修改系统路径。
 
-测试包可以直接运行 `WeChatGroupExporter.exe`。在「导出设置」里打开「华数 API Key 设置」，输入自己的密钥即可测试连接、保存、更换和清除。打开本地历史不需要密钥或手机。Windows 版与 Mac 版的密钥分开保存在各自的电脑上。
+- 打开本地历史或用本地模式识别，无需密钥。华数付费识别、线上群名和 CRM 提交需要网络及各自的密钥。程序不会附带他人的配置。
+- 导出时用数据线连接一台已解锁的安卓手机，允许 USB 调试并打开微信。如果 Windows 无法识别设备，可能需要安装[手机厂商的 USB 驱动](https://developer.android.com/studio/run/oem-usb)。
+- 自动搜索完整中文群名时，可点击「安装输入助手」，确认后才会向手机安装随包提供的助手。已安装的不会重装。手动进入群聊可跳过此步。输入助手按测试构建独立签名，不支持跨版本覆盖安装。
 
-从源码启动时，在 PowerShell 中进入仓库目录，依次运行以下命令。
+源码方式需要 Python 3.12 x64、ADB 和 Windows 简体中文 OCR。从源码启动时，在 PowerShell 中进入仓库目录，依次运行以下命令。
 
 ```powershell
 py -3.12 -m venv .venv
@@ -127,13 +129,13 @@ py -3.12 -m venv .venv
 
 ### 打包成 Windows 程序
 
-在安装依赖后运行以下命令。构建脚本会检查模型并调用 PyInstaller。
+构建机还需 JDK 17 和 Android SDK（ANDROID_HOME，平台 API 33 或更新版及 Build Tools）。构建脚本校验 Google 平台工具与两个识别模型，用临时测试证书编译签名输入助手，最后调用 PyInstaller。签名私钥不会打包。
 
 ```powershell
 .\build.ps1
 ```
 
-生成的 `dist\WeChatGroupExporter.exe` 可双击启动。目标电脑仍需 ADB 和 Windows 简体中文 OCR。
+生成的 `dist\WeChatGroupExporter.exe` 可双击启动。构建阶段需要联网，使用本地导出时无需联网。
 
 ## 导出群聊
 

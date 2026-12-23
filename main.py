@@ -37,16 +37,41 @@ def offline_test(app):
         assert window.today.text() == "当日" and not window.limit.isEnabled()
         window.close()
         picture = Image.new("RGB", (1156, 2510), "#ededed")
-        brush = ImageDraw.Draw(picture)
-        font = ImageFont.truetype(TEST_FONT, 48)
-        brush.text((315, 170), group + "(16)", fill="black", font=font)
-        brush.rectangle((34, 460, 149, 575), fill="#223344")
-        brush.text((190, 460), "测试", font=ImageFont.truetype(TEST_FONT, 34), fill="#868686")
-        brush.rounded_rectangle((181, 516, 700, 633), 10, fill="white")
-        brush.text((221, 542), "消息导出测试", font=font, fill="#161616")
+        if sys.platform == "win32" and getattr(sys, "frozen", False):
+            # Use synthetic text so the build machine need not have Chinese fonts.
+            from batch import adb_location
+            from portable_ocr import PortableOCR
+            from windows_runtime import ADB_VERSION, ROOT, helper_apk
+            import subprocess
+
+            assert LocalOCR is PortableOCR
+            assert window.install_helper.isEnabled()
+            with zipfile.ZipFile(helper_apk()) as apk:
+                assert {'AndroidManifest.xml', 'classes.dex'} <= set(apk.namelist())
+            with Image.open(ROOT / "portable_sample.png") as labels:
+                picture.paste(labels, (0, 140))
+            version = subprocess.check_output(
+                [adb_location(), "version"], timeout=10, creationflags=subprocess.CREATE_NO_WINDOW
+            )
+            assert ADB_VERSION.encode() in version, version
+        else:
+            brush = ImageDraw.Draw(picture)
+            font = ImageFont.truetype(TEST_FONT, 48)
+            brush.text((315, 170), group + "(16)", fill="black", font=font)
+            brush.rectangle((34, 460, 149, 575), fill="#223344")
+            brush.text((190, 460), "测试", font=ImageFont.truetype(TEST_FONT, 34), fill="#868686")
+            brush.rounded_rectangle((181, 516, 700, 633), 10, fill="white")
+            brush.text((221, 542), "消息导出测试", font=font, fill="#161616")
         with LocalOCR() as reader:
             phone = Phone("", reader.lines, threading.Event())
             assert phone.verify_title(picture, group)
+            if sys.platform == "win32" and getattr(sys, "frozen", False):
+                from chat_photos import _save_point
+
+                menu = Image.new("RGB", picture.size, "#f7f7f7")
+                with Image.open(ROOT / "photo_menu_labels.png") as labels:
+                    menu.paste(labels, (0, 1940))
+                assert _save_point(reader.lines(menu))
         pages = []
         add_page(picture, 0, tmp, pages)
         result = write_report(tmp / "output", group, pages, "测试完成", lambda _: None)

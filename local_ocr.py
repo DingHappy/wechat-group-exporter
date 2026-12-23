@@ -1,4 +1,4 @@
-"""Read the WeChat title and search results using local system OCR."""
+"""Read the WeChat title and search results using local OCR."""
 
 import base64
 import json
@@ -135,5 +135,11 @@ class MacOCR:
             return sorted(rows, key=lambda row: (row[2], row[1]))
 
 
-LocalOCR = MacOCR if sys.platform == "darwin" else WindowsOCR
+if sys.platform == "darwin":
+    LocalOCR = MacOCR
+elif (HERE / "det.onnx").is_file():
+    from portable_ocr import PortableOCR as LocalOCR
+else:
+    LocalOCR = WindowsOCR
+
 TEST_FONT = "/System/Library/Fonts/STHeiti Medium.ttc" if sys.platform == "darwin" else "msyh.ttc"

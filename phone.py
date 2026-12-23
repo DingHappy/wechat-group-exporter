@@ -258,7 +258,7 @@ class Phone:
         if self.stop.wait(delay):
             raise InterruptedError("已停止")
 
-    def _run(self, *args: str) -> bytes:
+    def _run(self, *args: str, timeout=15) -> bytes:
         self._wait()
         try:
             result = subprocess.run(
@@ -266,7 +266,7 @@ class Phone:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 check=False,
-                timeout=15,
+                timeout=timeout,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except subprocess.TimeoutExpired as error:
@@ -537,6 +537,28 @@ class Phone:
 
     def _has_export_ime(self) -> bool:
         return IME in self._shell("ime", "list", "-a", "-s").splitlines()
+
+    def install_input_helper(self) -> str:
+        """User-initiated installation on the single USB device bound by connect()."""
+        from windows_runtime import helper_apk
+
+        if not self.serial:
+            raise RuntimeError("请先连接一台安卓手机。")
+        if self._has_export_ime():
+            return "输入助手已安装，无需重复安装。"
+        if "package:" + IME_PACKAGE in self._shell("pm", "list", "packages", IME_PACKAGE).splitlines():
+            raise RuntimeError("手机上已有同名应用，未覆盖。请检查输入法设置或手动打开群。")
+        version = self._shell("getprop", "ro.build.version.sdk")
+        if not version.isdigit() or int(version) < 26:
+            raise RuntimeError("输入助手需要 Android 8.0 或以上版本。也可手动打开群聊导出。")
+        apk = helper_apk()
+        try:
+            self._run("-s", self.serial, "install", str(apk), timeout=120)
+        except RuntimeError as exc:
+            raise RuntimeError("安装未完成，请检查手机安装提示和 USB 授权。也可手动打开群聊导出。") from exc
+        if not self._has_export_ime():
+            raise RuntimeError("尚未检测到输入助手，请在手机上核对安装结果。")
+        return "输入助手安装成功，已可搜索完整中文群名。"
 
     def _defer_review(self) -> bool:
         return len(self.batch_targets) > 1 and not self.manual_retry

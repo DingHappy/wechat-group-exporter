@@ -402,6 +402,7 @@ class Worker(QThread):
     def __init__(self, job):
         super().__init__()
         self.job = job
+        self.install_requested = False
         self.stop = threading.Event()
         self.decision = threading.Event()
         self.chat_decision = threading.Event()
@@ -437,6 +438,9 @@ class Worker(QThread):
                 phone.search_progress = lambda name, msg: self.event.emit("progress", name, msg)
                 if self.job is None:
                     self.event.emit("device", "", phone.connect())
+                    if self.install_requested:
+                        self.event.emit("installing", "", "")
+                        self.event.emit("installed", "", phone.install_input_helper())
                 else:
                     if sys.platform == "win32" and not self.job.current_only:
                         from search_ocr import SearchOCR
@@ -624,6 +628,13 @@ class Window(QWidget):
         line.addWidget(self.device)
         self.detect = button("检测连接", lambda: self.launch(None))
         line.addWidget(self.detect)
+        self.install_helper = button("安装输入助手", self.confirm_install_helper, "soft")
+        self.install_helper.setToolTip("可选。用于在手机微信搜索完整中文群名，已安装则跳过。")
+        if sys.platform == "win32" and getattr(sys, "frozen", False):
+            line.addWidget(self.install_helper)
+        else:
+            self.install_helper.setParent(self)
+            self.install_helper.hide()
         self.snapshot = button("仅导出当前屏", self.save_current, "soft")
         self.snapshot.setToolTip("先在手机中打开目标群。只读取当前一屏，不切群、不翻页。")
         line.addWidget(self.snapshot)
@@ -1363,7 +1374,7 @@ class Window(QWidget):
         for control in self.online_controls:
             control.setEnabled(not value and self.crm_query is None)
         for w in [self.source_mode, self.editor, self.browse,
-                  self.detect, self.snapshot, self.key_settings,
+                  self.detect, self.install_helper, self.snapshot, self.key_settings,
                   self.download_photos, self.merge_history, self.order_preview,
                   self.all_pages, self.today, self.limited, self.recognition]:
             w.setEnabled(not value)
@@ -1375,10 +1386,30 @@ class Window(QWidget):
         self.stop.setEnabled(value and self.worker.job is not None and not self.worker.job.current_only)
         self.refresh_action()
 
-    def launch(self, job):
+    def confirm_install_helper(self):
+        if self.worker:
+            return
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("安装输入助手")
+        dialog.setText("在当前连接的安卓手机上安装「群聊导出输入助手」？")
+        dialog.setInformativeText(
+            "只需安装一次。批量搜索时会临时切换输入法，在微信搜索框填入完整群名，随后恢复。"
+            "请只连接一台手机，并在手机上确认安装。手动打开群聊无需安装。"
+        )
+        install = dialog.addButton("继续安装", QMessageBox.AcceptRole)
+        cancel = dialog.addButton("取消", QMessageBox.RejectRole)
+        dialog.setDefaultButton(cancel)
+        dialog.exec()
+        if dialog.clickedButton() == install:
+            self.launch(None, install=True)
+        dialog.deleteLater()
+
+    def launch(self, job, *, install=False):
         if self.worker:
             return
         self.worker = self.worker_factory(job)
+        if install:
+            self.worker.install_requested = True
         if job and job.deepseek:
             self.worker.preview.connect(self.approve_image)
         self.worker.event.connect(self.on_event)
@@ -1435,6 +1466,12 @@ class Window(QWidget):
                 self.set_detail("只读取当前一屏，请保持微信在前台。")
             else:
                 self.set_detail("请在手机上打开微信，选好群聊后开始导出。")
+        elif event == "installing":
+            self.status.setText("正在安装输入助手…")
+            self.set_detail("请在手机上确认安装，期间保持 USB 连接。")
+        elif event == "installed":
+            self.status.setText("输入助手已就绪")
+            self.set_detail(text)
         elif event in ("confirm_chat", "open_chat"):
             self.confirm_chat(name, manual=event == "open_chat")
         elif event in ("cancelled", "upload"):

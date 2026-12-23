@@ -78,12 +78,10 @@ jobs:
           }
           Test-ExportFeature '--test-key-settings'
           Test-ExportFeature '--test-order-preview'
-          $cap = Get-WindowsCapability -Online -Name 'Language.OCR~~~zh-CN~0.0.1.0' -ErrorAction SilentlyContinue
-          if ($cap.State -eq 'Installed' -and (Test-Path "$env:WINDIR/Fonts/msyh.ttc")) {
-            Test-ExportFeature '--self-test'
-          } else {
-            Write-Output 'Chinese OCR or font unavailable on this runner. Device OCR remains unverified.'
-          }
+          # Do not depend on the runner's Android SDK or language capabilities.
+          $env:Path = "$env:WINDIR\System32;$env:WINDIR"
+          Test-ExportFeature '--self-test'
+          Write-Output 'Bundled ADB, offline Chinese title, photo menu and transcript passed'
           $digest = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$digest  WeChatGroupExporter.exe" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
           "SHA256 $digest" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
