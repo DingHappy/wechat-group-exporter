@@ -334,9 +334,51 @@ def collect(rows, folder, notify=lambda _: None, *, approved=None):
     return items
 
 
+def merge_vital_evidence(rows, items):
+    """Pair a unique photo and text reading within one group's transcript."""
+    matches = defaultdict(list)
+    for index, item in enumerate(items):
+        if (item.get("preview_status") != "待核实" or item.get("edited_at")
+                or item.get("measured_at") or item.get("text_source_id")
+                or item["origin"] not in ("图片", "文字")):
+            continue
+        source = rows[item["source_id"] - 1]
+        day = _day(source)
+        values = (item["systolic_mmhg"], item["diastolic_mmhg"], item.get("heart_rate_bpm"))
+        if not day or None in values:
+            continue
+        if item["origin"] == "图片":
+            if not source.get("photo_sha256"):
+                continue
+        elif re.search(r"复测|(?:重|重新|再|再次|又)(?:测|量)|第[二三23]次", source["text"]):
+            continue
+        matches[(day, item.get("lead_id"), *values)].append(index)
+
+    merged = list(items)
+    for indices in matches.values():
+        # With several candidates, a repeat measurement could be lost by guessing.
+        if len(indices) != 2:
+            continue
+        a, b = indices
+        if items[a]["origin"] == items[b]["origin"]:
+            continue
+        photo, text = (items[a], items[b]) if items[a]["origin"] == "图片" else (items[b], items[a])
+        temperature = photo["temperature_c"]
+        if temperature is not None and text["temperature_c"] not in (None, temperature):
+            continue
+        # Keep the photo as the primary source for evidence and timestamp fallback.
+        merged[a] = dict(
+            photo,
+            text_source_id=text["source_id"],
+            temperature_c=temperature if temperature is not None else text["temperature_c"],
+        )
+        merged[b] = None
+    return [item for item in merged if item is not None]
+
+
 def complete(result, items):
     """Associate evidence and add the readings once all photos have been processed."""
-    result["vital_signs"] = items
+    result["vital_signs"] = merge_vital_evidence(result["messages"], items)
     _link_photos(result)
     if result.get("summary"):
         update_summary(result)

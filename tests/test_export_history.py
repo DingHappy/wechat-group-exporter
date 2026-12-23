@@ -112,8 +112,7 @@ class ExportHistoryTests(unittest.TestCase):
         book.save(path)
         book.close()
         host = self.window()
-        self.assertFalse(host.download_photos.isChecked())
-        host.download_photos.click()
+        self.assertTrue(host.download_photos.isChecked())
         self.assertIn("手机相册", host.engine_tip.text())
         with patch.object(host, "launch") as launch:
             host.snapshot.click()
@@ -130,6 +129,26 @@ class ExportHistoryTests(unittest.TestCase):
         with patch("chat_history.QDesktopServices.openUrl") as opened:
             links[0].click()
             self.assertEqual(Path(opened.call_args.args[0].toLocalFile()), photo)
+
+    def test_download_default_and_explicit_opt_out_survive_restart(self):
+        fresh = Window(self.root / "new.json")
+        self.addCleanup(fresh.close)
+        self.assertTrue(fresh.download_photos.isChecked())
+        host = self.window()
+        with patch.object(host, "launch") as launch:
+            host.launch_groups(("示例群",), review_targets=("示例群",))
+            self.assertTrue(launch.call_args.args[0].download_photos)
+            host.download_photos.click()
+            host.snapshot.click()
+            self.assertFalse(launch.call_args.args[0].download_photos)
+            host.launch_groups(("示例群",))
+            self.assertFalse(launch.call_args.args[0].download_photos)
+        host.close()
+        again = self.window()
+        self.assertFalse(again.download_photos.isChecked())
+        again.download_photos.click()
+        again.close()
+        self.assertTrue(self.window().download_photos.isChecked())
 
     def test_large_transcript_is_readable_without_model_limit(self):
         file = self.save("群聊导出_1", count=501)

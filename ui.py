@@ -519,7 +519,7 @@ class GroupRow(QFrame):
 
 
 class Window(QWidget):
-    def __init__(self, state_path=None, worker_factory=Worker):
+    def __init__(self, state_path=None, worker_factory=Worker, *, defer_online=False):
         super().__init__()
         self.setObjectName("window")
         self.setWindowTitle("微信群聊导出助手")
@@ -531,6 +531,7 @@ class Window(QWidget):
             or Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))
             / "groups.json"
         )
+        self.defer_online = defer_online
         self.worker_factory = worker_factory
         self.worker = None
         self.manual_entries = {}
@@ -540,6 +541,7 @@ class Window(QWidget):
         self.crm_query = None
         self.crm_reselect = {}
         self.batch_folder = None
+        self.batch_outcomes = {}
         self.pending_groups = {}
         self.review_targets = ()
         self.messages = []
@@ -598,6 +600,7 @@ class Window(QWidget):
             "limit": 0 if self.all_pages.isChecked() else self.limit.value(),
             "today_only": self.today.isChecked(),
             "merge_history": self.merge_history.isChecked(),
+            "download_photos": self.download_photos.isChecked(),
         }
         try:
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -684,6 +687,18 @@ class Window(QWidget):
             control.hide()
         self.add = button("添加到清单", self.add_groups, "soft", "add", "#0A7960")
         tools.addWidget(self.add)
+        self.batch_bar = QWidget()
+        actions = QHBoxLayout(self.batch_bar)
+        actions.setContentsMargins(0, 0, 0, 0)
+        self.batch_scope = QCheckBox("只看本次导出")
+        actions.addWidget(self.batch_scope)
+        actions.addStretch()
+        self.last_batch = button("上次核对", lambda: self.open_multi(last=True), "link")
+        actions.addWidget(self.last_batch)
+        self.batch_action = button("批量处理…", lambda: self.open_multi(), "soft")
+        self.batch_action.setToolTip("选择多个客户，批量识别、对照原话和预览提交")
+        actions.addWidget(self.batch_action)
+        left.addWidget(self.batch_bar)
         self.exports_list = HistoryList()
         self.exports_list.requested.connect(self.open_transcript)
         left.addWidget(self.exports_list, 1)
@@ -724,6 +739,8 @@ class Window(QWidget):
         self.history_tab.setChecked(tab == "orders")
         self.group_inputs.setVisible(tab == "groups")
         self.scroller.setVisible(tab == "groups")
+        self.batch_bar.setVisible(tab == "exports")
+        self.batch_scope.setVisible(bool(self.batch_outcomes))
         self.exports_list.setVisible(tab == "exports")
         self.history_list.setVisible(tab == "orders")
         self.list_hint.setText({
@@ -732,6 +749,40 @@ class Window(QWidget):
             "exports": "点击记录可查看本机聊天内容。最近导出的排在最前。",
             "orders": "点击记录可核对本地工单，无需连接手机或再次付费。",
         }[tab])
+
+    def open_multi(self, *, last=False):
+        from work_orders.batch_page import BatchPage
+        from work_orders.multi_review import last_reviews, load_groups
+
+        if self.worker or self.transcript or self.order_page:
+            return
+        self.switch_list("exports")
+        root = Path(self.path.text())
+        outcomes = self.batch_outcomes if self.batch_scope.isChecked() else {}
+        previous = last_reviews(root) if last else None
+        if last and not previous:
+            self.set_detail("还没有批量识别的草稿，请先点击「批量处理」。")
+            return
+        if last:
+            outcomes = {}
+        groups, saved = load_groups(root, self.online_ids if self.online else {}, outcomes,
+                                    resume=previous)
+        if not groups:
+            self.set_detail("没有可处理的历史导出，请先导出群聊。")
+            return
+        checked = () if outcomes else self.selected()
+        retryable = set(self.entries).intersection(outcomes)
+        page = BatchPage(self, root, groups, saved, checked=checked, retryable=retryable)
+        self.active_batch = page
+        try:
+            page.exec()
+            self.refresh_history()
+            if page.retry_names and not self.crm_query and all(
+                    n in self.entries for n in page.retry_names):
+                self.launch_groups(page.retry_names, review_targets=self.review_targets)
+        finally:
+            self.active_batch = None
+            page.deleteLater()
 
     def open_transcript(self, file):
         if self.worker or self.transcript or self.order_page:
@@ -821,9 +872,10 @@ class Window(QWidget):
         rule(right)
         files = row(right)
         self.download_photos = QCheckBox("同时下载聊天图片")
+        self.download_photos.setChecked(self.state.get("download_photos", True) is True)
         self.download_photos.setToolTip(
             "打开完整可见的照片，通过微信保存到手机相册，再复制到导出目录。"
-            "表情、视频、截断或无法核实的图片保留截图。"
+            "表情、视频、截断或无法核实的图片保留截图。下次启动会记住此选择。"
         )
         files.addWidget(self.download_photos)
         files.addStretch()
@@ -921,6 +973,9 @@ class Window(QWidget):
         self.path.setCursorPosition(len(str(path)))
         self.path.setToolTip(str(path))
         self.batch_folder = None
+        self.batch_outcomes.clear()
+        self.batch_scope.setChecked(False)
+        self.batch_scope.hide()
         self.refresh_history()
 
     def choose(self):
@@ -986,7 +1041,7 @@ class Window(QWidget):
         dialog.deleteLater()
 
     def load_online(self):
-        if self.worker or not self.online:
+        if self.defer_online or self.worker or not self.online:
             return
         self.crm_reselect = {n: self.online_ids[n] for n in self.selected()}
         self.pending_button.setEnabled(False)
@@ -1302,6 +1357,7 @@ class Window(QWidget):
 
     def busy(self, value):
         self.update_pending()
+        self.batch_bar.setEnabled(not value)
         self.history_list.setEnabled(not value)
         self.exports_list.setEnabled(not value)
         for control in self.online_controls:
@@ -1342,6 +1398,12 @@ class Window(QWidget):
         self.progress.setRange(0, 0)
         if job:
             self.batch_folder = None
+            if not job.review_targets:
+                self.batch_outcomes.clear()
+            if not job.current_only:
+                for name in job.groups:
+                    self.batch_outcomes[name] = ("stopped", None, "本次尚未导出。")
+            self.batch_scope.setChecked(bool(self.batch_outcomes))
         if job and not job.current_only:
             if not job.review_targets:
                 self.clear_pending()
@@ -1413,6 +1475,8 @@ class Window(QWidget):
             self.set_detail(text)
             self.status.setToolTip(name)
         elif event in ("saved", "partial", "error", "stopped", "empty", "deferred", "duplicate"):
+            if name in self.batch_outcomes:
+                self.batch_outcomes[name] = (event, self.batch_folder, text)
             self.finished_groups += 1
             if event == "duplicate":
                 self.duplicate_groups += 1
@@ -1467,7 +1531,7 @@ class Window(QWidget):
                     self.detail.setToolTip("\n".join(f"{group}　{note}" for group, note in self.photo_results))
                 return
             self.set_detail(
-                "点击「导出历史」中的群名查看聊天记录。"
+                "在「导出历史」点击「批量处理」统一识别和核对。"
                 if self.success + self.partial
                 else "本次没有保存聊天记录。"
             )
@@ -1503,6 +1567,10 @@ class Window(QWidget):
             dialog.deleteLater()
 
     def closeEvent(self, event):
+        if getattr(self, "active_batch", None):
+            self.active_batch.raise_()
+            event.ignore()
+            return
         if self.order_page and not self.order_page.can_exit():
             event.ignore()
             return

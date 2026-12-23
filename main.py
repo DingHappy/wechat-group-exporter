@@ -26,6 +26,7 @@ def offline_test(app):
     with TemporaryDirectory() as scratch:
         tmp = Path(scratch)
         window = Window(tmp / "test.json")
+        assert window.download_photos.isChecked()
         window.setAttribute(Qt.WA_DontShowOnScreen)
         window.show()
         window.editor.setPlainText(group + "\n第二测试群")
@@ -265,6 +266,37 @@ def main():
             assert menu.review.order(1)["preview_status"] == "待核实"
             assert "炒青菜、冬瓜汤" in menu.review.order(1)["work_description"]
             menu.reject()
+            from work_orders.batch_page import BatchPage
+            from work_orders.multi_review import load_groups
+            extra = batch / "另一个群"
+            extra.mkdir()
+            book = Workbook()
+            sheet = book.active
+            sheet.append(["另一个群 · 聊天记录"])
+            sheet.append(["仅当日（2025-04-01）"])
+            sheet["E3"] = "消息内容"
+            sheet.append([1, "上午8:20", "测试用户", "文字", "血压 112/78 脉搏 72"])
+            book.save(extra / "聊天记录.xlsx")
+            groups, saved = load_groups(path, {})
+            assert len(groups) == 2
+            page = BatchPage(None, path, groups, saved)
+            page.setAttribute(Qt.WA_DontShowOnScreen)
+            page.show()
+            from PySide6.QtWidgets import QRadioButton
+            modes = page.surface.findChildren(QRadioButton)
+            assert page.cloud and any("DeepSeek" in r.text() and r.isChecked() for r in modes)
+            next(r for r in modes if "本地识别" in r.text()).click()
+            if page.cloud:
+                raise RuntimeError("无法切换到本地识别，自检已停止。")
+            page.recognize()
+            assert page.worker and page.worker.wait(30000)
+            app.processEvents()
+            assert page.phase == 1 and len(page.groupRows) == 2
+            i = next(i for i, g in enumerate(groups) if g.name == "另一个群")
+            page.detail(i)
+            assert groups[i].items[0].vals == ("112", "78", "72")
+            assert page.items("已确认") == []
+            page.reject()
         return 0
     settings_dir = Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))
     settings_dir.mkdir(parents=True, exist_ok=True)
@@ -281,13 +313,24 @@ def main():
         initial = launch_dir / "初始群聊.json"
         if initial.is_file():
             settings.write_bytes(initial.read_bytes())
-    window = Window(settings)
+    resume = "--batch-review" in sys.argv
+    batch_start = resume or "--batch-select" in sys.argv
+    window = Window(settings, defer_online=batch_start)
     area = window.screen().availableGeometry()
     window.resize(min(window.width(), area.width() - 20), min(window.height(), area.height() - 50))
     window.show()
     if sys.platform in ("darwin", "win32") and "--api-key-settings" in sys.argv:
         QTimer.singleShot(0, window.configure_key)
-    if "--order-preview" in sys.argv:
+    if batch_start:
+        def resume_local():
+            try:
+                window.open_multi(last=resume)
+            finally:
+                window.defer_online = False
+                if window.online:
+                    window.load_online()
+        QTimer.singleShot(0, resume_local)
+    elif "--order-preview" in sys.argv:
         QTimer.singleShot(0, window.preview_orders)
     return app.exec()
 

@@ -16,7 +16,7 @@ from work_orders import intake, photo_review
 from work_orders.meter_ocr import _agree, read_display
 from work_orders.panel import OrderDialog
 from work_orders.review_store import CONFIRMED, PENDING, Review, history
-from work_orders.vitals import from_message, reading, validate_reading
+from work_orders.vitals import draft, from_message, reading, validate_reading
 
 
 class MeasurementTests(unittest.TestCase):
@@ -69,6 +69,29 @@ class MeasurementTests(unittest.TestCase):
         for rate in (False, 0, 1.1, -7, 1200, "75"):
             with self.assertRaises(ValueError):
                 validate_reading(reading(heart_rate=rate))
+
+    def test_pair_only_unambiguous_complete_readings_on_one_day(self):
+        value = reading(120, 80, heart_rate=75)
+        photo, text = draft(1, value, "图片"), draft(2, value, "文字")
+        rows = [dict(id=1, time="上午9:01", photo_sha256="a"*64),
+                dict(id=2, time="下午1:12", text="血压120/80 脉搏75")]
+        merge = photo_review.merge_vital_evidence
+        merged = merge(rows, [photo, text])
+        self.assertEqual(merged, [dict(photo, text_source_id=2)])
+        self.assertEqual(merge(rows, merged), merged)
+        self.assertEqual(merge(rows, [photo, dict(text, temperature_c=36.5)])[0]["temperature_c"], 36.5)
+        for pair in ([text, text], [photo, photo], [photo, text, dict(photo)],
+                     [photo, dict(text, heart_rate_bpm=76)], [photo, dict(text, diastolic_mmhg=79)],
+                     [photo, dict(text, systolic_mmhg=121)], [photo, dict(text, origin="手动")],
+                     [dict(photo, heart_rate_bpm=None), dict(text, heart_rate_bpm=None)],
+                     [dict(photo, temperature_c=36.4), dict(text, temperature_c=36.5)],
+                     [photo, dict(text, preview_status=CONFIRMED)],
+                     [photo, dict(text, lead_id=3)], [photo, dict(text, edited_at="edited")]):
+            self.assertEqual(merge(rows, pair), pair)
+        for changes in (dict(time="昨天 13:12"), dict(time=""), dict(text="复测血压120/80 脉搏75")):
+            self.assertEqual(merge([rows[0], rows[1] | changes], [photo, text]), [photo, text])
+        dated = [dict(rows[0], export_day="2026-01-02"), dict(rows[1], export_day="2026-01-03")]
+        self.assertEqual(merge(dated, [photo, text]), [photo, text])
 
     def test_invalid_measurements(self):
         for fields in (reading(), reading(88), reading(None, 70), reading(60, 98),
@@ -217,6 +240,31 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(len(Review.load(item.file).data["vital_signs"]), 1)
         self.assertEqual(history(self.root, with_vitals=True)[0][0][-2:], (1, 1))
         self.api.assert_not_called()
+
+    def test_local_pair_retains_photo_text_and_summary_after_reopen(self):
+        group, rows = intake.load_chat(self.excel, include_photos=True)
+        rows[4].update(time="下午3:45", sender="另一个群友", text="血压123/69 脉搏72")
+        self.scan.side_effect = [("餐食", None), ("血压计", reading(123, 69, heart_rate=72))]
+        result = photo_review.analyze(intake.local_preview(group, rows), self.folder)
+        saved = Review.create(self.root, result, photo_source=self.folder)
+        reopened = Review.load(saved.file)
+        item, = reopened.data["vital_signs"]
+        self.assertEqual((item["source_id"], item["text_source_id"]), (4, 5))
+        self.assertEqual(reopened.picture(4).read_bytes(), self.device.read_bytes())
+        self.assertEqual(reopened.data["summary"].count("123/69"), 1)
+        panel = OrderDialog(None, self.root)
+        self.addCleanup(panel.deleteLater)
+        panel.show()
+        panel.vitals_tab.click()
+        for title, mid in (("定位文字", 5), ("定位图片", 4)):
+            b = next(b for b in panel.vital_list.findChildren(QPushButton) if b.text() == title)
+            b.click()
+            self.assertIn(f"消息 {mid:02d}", panel.info.text())
+        panel.close()
+        for invalid in (True, 0, 4, 8):
+            with self.assertRaises(ValueError):
+                Review.create(self.root, dict(result, vital_signs=[dict(item, text_source_id=invalid)]),
+                              photo_source=self.folder)
 
     def test_edit_legacy_measurement_with_pulse_and_reopen(self):
         data = self.analyze()

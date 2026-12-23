@@ -16,6 +16,7 @@ from phone import SIZE
 from report import CHAT_BOX, _blocks, _runs, message_spans
 
 GALLERY = "com.tencent.mm.ui.chatting.gallery.ImageGalleryUI"
+STICKER_VIEWER = "com.tencent.mm.plugin.lite.ui.WxaLiteAppLiteUI"
 ALBUMS = ("/sdcard/Pictures/WeiXin", "/sdcard/DCIM/WeiXin", "/sdcard/tencent/MicroMsg/WeiXin",
           "/sdcard/Pictures/WeChat", "/sdcard/Download/WeiXin")
 FORMATS = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}
@@ -32,7 +33,25 @@ def _matches(sample, image):
             and np.corrcoef(other.ravel(), sample.ravel())[0, 1] > .90)
 
 
-def photo_box(block, side):
+def _square_sticker(pixels, screen_size):
+    """Small WeChat stickers are square on device and lack the rounded corners of photos."""
+    if not isinstance(screen_size, tuple):
+        return False
+    h, w = pixels.shape[:2]
+    width = w * screen_size[0] / SIZE[0]
+    height = h * screen_size[1] / SIZE[1]
+    if w > SIZE[0] / 3 or abs(width - height) > .04 * max(width, height):
+        return False
+    rounded = 0
+    for corner in (pixels, pixels[::-1], pixels[:, ::-1], pixels[::-1, ::-1]):
+        background = np.abs(corner[:7, :7].astype(np.int16) - 237).max(axis=2) <= 8
+        # Resampling or stitching can leave one row of chat background at the edge.
+        if background.sum() >= 10:
+            rounded += 1
+    return rounded < 2
+
+
+def photo_box(block, side, screen_size=None):
     """Only accept an avatar-aligned, complete, textured rectangle. Ignore cards and bubbles."""
     if side not in ("left", "right") or not 150 <= len(block) <= 790:
         return None
@@ -52,6 +71,8 @@ def photo_box(block, side):
     if not 145 <= end - x <= 560 or not 315 <= max(end - x, bottom - top) <= 690:
         return None
     if abs(x - 182 if side == "left" else end - 974) > 13:
+        return None
+    if _square_sticker(block[top:bottom, x:end], screen_size):
         return None
     patch = block[top:bottom:3, x:end:3].astype(np.int16)
     if (np.abs(patch - 237).max(axis=2) <= 8).mean() > .09:
@@ -227,6 +248,14 @@ def download(phone, box, thumbnail, notify=None):
     x, y, r, b = box
     phone._input(phone._activity, "tap", str((x + r) // 2), str((y + b) // 2))
     if not _wait_for(phone, GALLERY):
+        if phone._focus() == STICKER_VIEWER:
+            # Only back out of this specific viewer after our own verified tap.
+            phone._input(STICKER_VIEWER, "keyevent", "4")
+            if not _wait_for(phone, phone._activity) or not _matches(
+                _sample(thumbnail), phone.frame().crop(box)
+            ):
+                raise RuntimeError("表情预览关闭后未能核对原聊天位置，已暂停。")
+            return _skip(notify, "微信打开了表情或小程序，已跳过")
         phone.frame()
         return _skip(notify, "微信未打开图片预览页")
     sample = _sample(thumbnail)
@@ -287,7 +316,7 @@ class PhotoCollector:
             position = start - self.distance
             if self._attempted(position):
                 continue
-            box = photo_box(pixels[start:end], side)
+            box = photo_box(pixels[start:end], side, getattr(self.phone, "screen_size", None))
             if not box:
                 continue
             x, y, r, b = box
@@ -320,7 +349,7 @@ class PhotoCollector:
         for block in _blocks(pages, lambda _: None):
             if block.edge or self._attempted(block.position):
                 continue
-            box = photo_box(block.pixels, block.side)
+            box = photo_box(block.pixels, block.side, getattr(self.phone, "screen_size", None))
             if box:
                 pending[block.position] = (
                     block.side, _sample(Image.fromarray(block.pixels).crop(box))
@@ -342,9 +371,9 @@ class PhotoCollector:
         # Bound the pass even if the handset barely moves on a swipe.
         for _ in range(2 * len(pages) + 2):
             self.visit(window.crop(current, self.distance), expected=pending)
-            if not pending or max(pending) + self.distance <= 0 or self.distance < 100:
+            if not pending or max(pending) + self.distance <= 0 or self.distance <= 4:
                 break
-            after = slide(self.phone, stop, -min(HISTORY_STEP, self.distance),
+            after = slide(self.phone, stop, -min(HISTORY_STEP, max(160, self.distance)),
                           HISTORY_DURATION_MS, HISTORY_SETTLE_SECONDS)
             shift = offset(after, current)
             if shift is None:
@@ -366,7 +395,7 @@ class PhotoCollector:
                           if block.position + d in self.saved), None)
             if not photo or block.edge or block.side != photo.side:
                 continue
-            box = photo_box(block.pixels, block.side)
+            box = photo_box(block.pixels, block.side, getattr(self.phone, "screen_size", None))
             if box and _matches(photo.sample, Image.fromarray(block.pixels).crop(box)):
                 link = "图片/聊天图片/" + photo.path.name
                 (staging / link).parent.mkdir(exist_ok=True)

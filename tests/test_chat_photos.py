@@ -14,7 +14,7 @@ from PIL import Image
 from batch import Job, run_job
 from capture import add_page, collect
 from chat_photos import (
-    GALLERY, PhotoCollector, _album, _new_file, _sample, _save_point, download,
+    GALLERY, STICKER_VIEWER, PhotoCollector, _album, _new_file, _sample, _save_point, download,
 )
 from phone import CHAT, SIZE, Phone
 from report import Message, _cloud_rows, write_report
@@ -90,6 +90,61 @@ class ChatPhotoTests(unittest.TestCase):
             fetch.assert_called_once()
         report = write_report(self.root / "out", "测试群", pages, "", self.notify, photos=self.photos)
         self.assertEqual((report["rows"], report["photos"]), (1, 1))
+
+    def test_skip_small_square_sticker_on_rescaled_device_but_keep_rounded_photo(self):
+        # The physical 324px square is stretched vertically in the reference frame.
+        self.phone.screen_size = (1080, 1920)
+        x, y, r, b = self.box
+        self.frame.paste("#ededed", (x, y, r, b))
+        self.frame.paste(self.thumb.resize((347, 425)), (x, y))
+        self.frame.paste("#ededed", (x + 340, y + 424, x + 347, y + 425))
+        with patch("chat_photos.download", return_value=None) as fetch:
+            self.photos.visit(self.frame)
+            pages = []
+            add_page(self.frame, 0, self.root, pages)
+            self.photos.revisit(pages, Mock())
+            fetch.assert_not_called()
+            self.phone.frame.assert_not_called()
+            for left in (x, x + 343):
+                for top in (y, y + 421):
+                    self.frame.paste("#ededed", (left, top, left + 4, top + 4))
+            self.photos.visit(self.frame)
+            fetch.assert_called_once()
+
+    def test_revisit_does_not_stop_just_short_of_latest_photo(self):
+        from day_filter import DayFilter
+
+        window = DayFilter(Mock())
+        window.first = -200
+        pages = []
+        add_page(self.frame, 0, self.root, pages)
+        self.photos.visit(None, 70)
+        self.phone.frame.return_value = Image.new("RGB", SIZE, "#ededed")
+        with (patch("chat_photos.slide", return_value=self.frame),
+              patch("chat_photos.offset", return_value=-70),
+              patch("chat_photos.download", return_value=(self.data, "jpg")) as fetch):
+            self.photos.revisit(pages, window)
+            fetch.assert_called_once()
+
+    def test_return_from_sticker_viewer_requires_same_chat_and_thumbnail(self):
+        self.phone._focus.return_value = STICKER_VIEWER
+        with patch("chat_photos._wait_for", side_effect=[False, True]):
+            self.assertIsNone(download(self.phone, self.box, self.thumb, self.notify))
+        self.phone._input.assert_called_with(STICKER_VIEWER, "keyevent", "4")
+        self.notify.assert_called_once()
+        self.phone.frame.side_effect = [self.frame, scene(seed=11)[0]]
+        with patch("chat_photos._wait_for", side_effect=[False, True]):
+            with self.assertRaisesRegex(RuntimeError, "未能核对原聊天位置"):
+                download(self.phone, self.box, self.thumb, self.notify)
+
+    def test_no_back_for_unexpected_activity(self):
+        self.phone._focus.return_value = "other.activity"
+        self.phone.frame.side_effect = [self.frame, RuntimeError("页面发生变化")]
+        with patch("chat_photos._wait_for", return_value=False):
+            with self.assertRaises(RuntimeError):
+                download(self.phone, self.box, self.thumb)
+        self.phone._input.assert_called_once()
+        self.assertEqual(self.phone._input.call_args.args[1], "tap")
 
     def test_content_masked_by_day_filter_is_never_opened(self):
         window = Mock()

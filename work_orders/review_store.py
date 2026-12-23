@@ -83,6 +83,12 @@ def validate(data):
             raise invalid
         item.setdefault("heart_rate_bpm", None)
         validate_reading(item)
+        if "text_source_id" in item:
+            text_id = item["text_source_id"]
+            if (type(text_id) is not int or not 1 <= text_id <= len(messages)
+                    or item["origin"] != "图片" or messages[text_id - 1].get("photo")
+                    or not messages[item["source_id"] - 1].get("photo_sha256")):
+                raise invalid
     if sum(len(m["text"]) + len(m["time"]) for m in messages) > 60000:
         raise invalid
     seen = set()

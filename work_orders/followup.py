@@ -17,6 +17,7 @@ import crm
 from crm import CrmError
 from work_orders import health_sync as health, intake, menu_sync
 from work_orders.photo_review import image_bytes
+from work_orders.vitals import evidence_ids
 
 BJ = timezone(timedelta(hours=8))
 BUCKET = "health-1309172277.cos.ap-shanghai.myqcloud.com"
@@ -64,7 +65,7 @@ def summary(review, number):
     order = review.order(number)
     lines = [order["title"] + ("　" + order["requester_name"] if order["requester_name"] else ""),
              order["work_description"], order["follow_up"]]
-    reserved = {v["source_id"] for v in review.data.get("vital_signs", [])}
+    reserved = {mid for v in review.data.get("vital_signs", []) for mid in evidence_ids(v)}
     replies = [m for m in review.progress(number) if m["id"] not in reserved]
     if replies:
         lines.append("后续进展")

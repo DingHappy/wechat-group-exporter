@@ -118,7 +118,7 @@ def approve_photos(panel, rows, folder):
         dialog.deleteLater()
 
 
-def choose_photos(panel, number):
+def select_photo_ids(panel, number):
     dialog = QDialog(panel)
     dialog.setWindowTitle(f"工单 {number:02d} · 关联图片")
     dialog.resize(485, 465)
@@ -144,8 +144,17 @@ def choose_photos(panel, number):
     foot.addStretch()
     foot.addWidget(button("取消", dialog.reject))
     foot.addWidget(button("保存关联", dialog.accept, "action"))
-    if dialog.exec() == QDialog.Accepted:
-        ids = [key for key, c in options.items() if c.isChecked()]
+    try:
+        if dialog.exec() == QDialog.Accepted:
+            return [key for key, c in options.items() if c.isChecked()]
+        return None
+    finally:
+        dialog.deleteLater()
+
+
+def choose_photos(panel, number):
+    ids = select_photo_ids(panel, number)
+    if ids is not None:
         if panel.apply_change(panel.review.attach, number, ids):
             panel.render_chat()
             panel.render_orders(True)
@@ -252,7 +261,8 @@ def vital_card(panel, index, item):
     card, box = frame("order", (15, 13, 15, 11), 10)
     top = row(box)
     top.addWidget(label(f"{index+1:02d}", "number"))
-    top.addWidget(label(item["origin"] + "记录", "name"))
+    text_id = item.get("text_source_id")
+    top.addWidget(label("图文合并" if text_id else item["origin"] + "记录", "name"))
     top.addStretch()
     done = item["preview_status"] == CONFIRMED
     top.addWidget(label(item["preview_status"], "verified" if done else "pending"))
@@ -266,11 +276,17 @@ def vital_card(panel, index, item):
     if msg.get("photo"):
         box.addWidget(picture_button(panel, source, large=True), 0, Qt.AlignLeft)
     box.addWidget(label(f"消息 {source:02d}   ·   {msg['sender']}   {msg['time']}", "muted", True))
+    if text_id:
+        text = panel.review.data["messages"][text_id - 1]
+        box.addWidget(label(f"文字 {text_id:02d}   ·   {text['sender']}   {text['time']}", "muted", True))
     box.addWidget(label(f"实测时间   {item.get('measured_at') or '未提供'}      "
                         f"潜客 ID   {item.get('lead_id') or '未匹配'}", "meta", True))
     divider(box)
     actions = row(box, 5)
-    actions.addWidget(button("定位原话", partial(panel.locate_vital, source), "locate"))
+    actions.addWidget(button("定位图片" if text_id else "定位原话",
+                             partial(panel.locate_vital, source), "locate"))
+    if text_id:
+        actions.addWidget(button("定位文字", partial(panel.locate_vital, text_id), "locate"))
     actions.addStretch()
     actions.addWidget(button("删除", partial(panel.change_vital, index, True), "deleteOrder"))
     actions.addWidget(button("编辑", partial(measurement_form, panel, index), "editOrder"))

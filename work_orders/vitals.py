@@ -77,6 +77,12 @@ def draft(source_id, values, origin):
                 measured_at=None, preview_status="待核实")
 
 
+def evidence_ids(item):
+    """The primary source supplies the photo and default time, even for a text-first pair."""
+    sources = (item["source_id"],)
+    return sources + (item["text_source_id"],) if "text_source_id" in item else sources
+
+
 def _measurement_line(item, messages):
     """Render validated readings without inferring a measurement time from WeChat."""
     source = messages[item["source_id"] - 1]
@@ -86,6 +92,8 @@ def _measurement_line(item, messages):
         when = "微信消息 " + source["time"]
     else:
         when = f"消息 {item['source_id']:02d}"
+    if item.get("text_source_id"):
+        when += "（图文合并）"
     fields = []
     if item["systolic_mmhg"] is not None and item["diastolic_mmhg"] is not None:
         fields.append(f"血压 {item['systolic_mmhg']}/{item['diastolic_mmhg']} mmHg")
