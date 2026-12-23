@@ -9,7 +9,7 @@ from PIL import Image, ImageDraw
 from search_ocr import SearchOCR
 from phone import (
     CHAT, MAIN, RESULTS_BOX, SEARCH, SIZE, TITLE, TOOLS, Phone, _recent_row, _results,
-    _search_code, _search_results,
+    GroupNeedsReview, _search_code, _search_results,
 )
 
 PREFIX = "模拟项目-设备维护-"
@@ -138,6 +138,40 @@ class SimulatedPhone(Phone):
 
 
 class NavigationTests(unittest.TestCase):
+    def test_chatting_main_ui_supports_current_group_batch_and_search_return(self):
+        activity = "com.tencent.mm.ui.chatting.variants.ChattingMainUI"
+        for component in (activity, ".ui.chatting.variants.ChattingMainUI"):
+            with self.subTest(component=component):
+                phone = SimulatedPhone([])
+                phone.batch_targets = (NAME, "模拟乙群")
+                phone._focus = Phone._focus.__get__(phone)
+                phone._shell = Mock(return_value="mCurrentFocus=Window{abc u0 com.tencent.mm/"
+                                    + component + "}")
+                phone.lines = lambda image: phone.heading
+                self.assertEqual(phone.current_group()[0], NAME)
+                self.assertIs(phone.open_group(NAME), phone.screen)
+                self.assertEqual(phone._activity, activity)
+                self.assertIsNone(phone._find_result(NAME))
+                self.assertIs(phone._finish_open(NAME), phone.screen)
+                self.assertIs(phone.frame(), phone.screen)
+                self.assertTrue(all(c.args == ("dumpsys window | grep mCurrentFocus",)
+                                    for c in phone._shell.call_args_list))
+                # Changing the actual activity must still stop input before a swipe.
+                phone._shell.return_value = "mCurrentFocus=Window{abc u0 com.tencent.mm/" + CHAT + "}"
+                with self.assertRaisesRegex(RuntimeError, "手机页面发生变化"):
+                    phone.swipe(500, 600)
+                self.assertEqual(phone._shell.call_args.args, ("dumpsys window | grep mCurrentFocus",))
+
+    def test_unknown_wechat_page_does_not_trigger_input_or_an_unlock_warning(self):
+        phone = SimulatedPhone([])
+        phone.activity = "com.tencent.mm.ui.chatting.variants.UnrelatedUI"
+        phone.batch_targets = (NAME, "模拟乙群")
+        with self.assertRaisesRegex(GroupNeedsReview, "微信页面"):
+            phone.open_group(NAME)
+        with self.assertRaisesRegex(RuntimeError, "微信页面"):
+            phone.current_group()
+        self.assertFalse(phone.taps)
+
     def test_second_group_waits_for_settled_toolbar_before_first_swipe(self):
         phone = SimulatedPhone([SECTION, COLLAPSED])
         phone.batch_targets = ("模拟甲群", NAME)

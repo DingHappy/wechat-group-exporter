@@ -20,6 +20,8 @@ SEARCH = "com.tencent.mm.plugin.fts.ui.FTSMainUI"
 IME_PACKAGE = "io.github.groupchat.exportime"
 IME = IME_PACKAGE + "/.ExportIme"
 CHAT = "com.tencent.mm.ui.chatting.ChattingUI"
+# Keep the exact component for _require, including when returning from the gallery.
+CHAT_PAGES = (MAIN, CHAT, "com.tencent.mm.ui.chatting.variants.ChattingMainUI")
 TITLE = (155, 143, 1005, 279)
 TOOLS = (10, 2300, 110, 2425)
 TOOL_CHANGE_LIMIT = .04
@@ -402,7 +404,9 @@ class Phone:
     def current_group(self) -> tuple[str, Image.Image]:
         """Take exactly one screenshot without launching WeChat or injecting any input."""
         activity = self._focus()
-        if activity not in (MAIN, CHAT):
+        if activity not in CHAT_PAGES:
+            if activity:
+                raise RuntimeError("当前微信页面无法导出，请打开目标群并收起键盘。")
             raise RuntimeError("请解锁手机，打开要导出的微信群并收起键盘。")
         image = self._capture(activity)
         names = []
@@ -457,7 +461,7 @@ class Phone:
         seen_section = False
         for attempt, delay in enumerate((0.85, 0.65, 1.0)):
             self._wait(delay)
-            if self._focus() in (MAIN, CHAT):
+            if self._focus() in CHAT_PAGES:
                 return None
             screen = self._capture(SEARCH)
             results = screen.crop(RESULTS_BOX)
@@ -525,7 +529,7 @@ class Phone:
                 self.search_progress(name, f"请在手机上点开目标群（{remaining} 秒）。{reason}")
                 self._wait(1.0)
                 activity = self._focus()
-                if activity in (MAIN, CHAT):
+                if activity in CHAT_PAGES:
                     return None
                 if activity != SEARCH:
                     raise RuntimeError("微信搜索页面已切换，已停止。" + RETRY)
@@ -703,7 +707,7 @@ class Phone:
         for delay in delays:
             self._wait(delay)
             activity = self._focus()
-            image = self._capture(activity) if activity in (MAIN, CHAT) else None
+            image = self._capture(activity) if activity in CHAT_PAGES else None
             if (image is not None and self.verify_title(image, name)
                     and self._has_toolbar(image)):
                 box, _ = self._toolbar(image)
@@ -772,9 +776,11 @@ class Phone:
             self._wait(1.3)
         for _ in range(5):
             activity = self._focus()
-            if activity not in (MAIN, CHAT, SEARCH):
+            if not activity:
                 raise RuntimeError("请解锁手机，打开微信并切换到消息列表。")
             if activity != SEARCH:
+                if activity not in CHAT_PAGES:
+                    raise GroupNeedsReview("当前微信页面无法自动切群，请返回消息列表或打开目标群。")
                 image = self._capture(activity)
                 headings = self._headings(image)
                 if activity == MAIN and any(_inbox_title(text) for text in headings):
