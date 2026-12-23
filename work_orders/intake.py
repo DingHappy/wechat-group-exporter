@@ -77,7 +77,8 @@ def read_transcript(path, *, limit=None):
         for sheet in book.worksheets:
             values = sheet.iter_rows(max_col=8, values_only=True)
             title = str(next(values, [None])[0] or "")
-            next(values, None)
+            context = str(next(values, [None])[0] or "")
+            day = re.search(r"仅当日（(\d{4}-\d\d-\d\d)）", context)
             header = next(values, None)
             if not header or header[4] != "消息内容":
                 raise ValueError("请选择导出助手生成的聊天记录表。")
@@ -93,6 +94,8 @@ def read_transcript(path, *, limit=None):
                         text = f"[{kind}] {text}"
                     rows.append({"sender": str(r[2] or ""), "text": text,
                                  "time": str(r[1] or ""), "review": bool(r[5])})
+                    if day:
+                        rows[-1]["export_day"] = day[1]
                     if (header[7] == "聊天图片" and isinstance(r[7], str)
                             and re.fullmatch(r"微信图片-[0-9]{4,9}\.(jpg|png|webp)", r[7])):
                         rows[-1]["photo"] = r[7]
@@ -119,8 +122,9 @@ def load_chat(path, *, include_photos=False):
     normalized = normalize(rows)
     if include_photos and path.suffix.lower() == ".xlsx":
         for record, original in zip(normalized, rows):
-            if "photo" in original:
-                record["photo"] = original["photo"]
+            for field in ("photo", "export_day"):
+                if field in original:
+                    record[field] = original[field]
     return group, normalized
 
 

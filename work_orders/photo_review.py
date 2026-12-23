@@ -4,11 +4,12 @@ import io
 import re
 import sys
 import unicodedata
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from PIL import Image, ImageOps
 
+from day_filter import message_day
 from local_ocr import LocalOCR
 from work_orders import wasu_photos
 from work_orders.meal_requests import menu_changes
@@ -187,23 +188,54 @@ def _nearby(rows, source, radius):
             yield row
 
 
+def _day(row):
+    return message_day(row["time"], row.get("export_day"))
+
+
+def _daily_menus(rows, orders=()):
+    """Count distinct menu messages, including ones omitted from the model's orders."""
+    sources = {row["id"] for row in rows if menu_entry(row["text"])}
+    by_day = defaultdict(set)
+    for mid in sources:
+        by_day[_day(rows[mid - 1])].add(mid)
+    # A model can also recognize one menu split across several messages.
+    for order in orders:
+        ids = order["source_ids"]
+        if order.get("category") == "备餐安排" and not sources.intersection(ids):
+            days = {_day(rows[mid - 1]) for mid in ids}
+            by_day[days.pop() if len(days) == 1 else None].add(ids[0])
+    return by_day
+
+
+def _unique_menu(menus, day):
+    candidates = menus.get(day, ())
+    if day and not menus.get(None) and len(candidates) == 1:
+        return next(iter(candidates))
+    return None
+
+
 def menu_context(excel, selected, fallback):
-    """The one-menu shortcut may include nearby photos, never unrelated messages."""
+    """Select candidate pictures before narrowing the transcript to one menu."""
     from work_orders.intake import load_chat
     try:
         _, rows = load_chat(excel, include_photos=True)
     except Exception:
         return fallback
     hits = [m for m in rows if all(m[k] == fallback[0][k] for k in ("text", "time", "sender"))]
-    if len(hits) != 1 or not selected.get("time"):
+    if len(hits) != 1:
         return fallback
-    nearby = list(_nearby(rows, hits[0], 3))
-    if any(menu_entry(m["text"]) for m in nearby):
-        return fallback
-    ids = {m["id"] for m in nearby if m.get("photo")}
-    for change in menu_changes(rows).get(hits[0]["id"], []):
+    menu = hits[0]
+    day = _day(menu)
+    if _unique_menu(_daily_menus(rows), day) == menu["id"]:
+        ids = {m["id"] for m in rows if m.get("photo") and _day(m) == day}
+    else:
+        nearby = list(_nearby(rows, menu, 3))
+        if not menu["time"] or any(menu_entry(m["text"]) for m in nearby):
+            return fallback
+        ids = {m["id"] for m in nearby if m.get("photo") and _day(m) == day}
+    for change in menu_changes(rows).get(menu["id"], []):
         ids.update(change["source_ids"] + change["context_ids"])
-    return fallback + [dict(rows[mid-1], id=i) for i, mid in enumerate(sorted(ids), 2)]
+    return [dict(menu, id=1)] + [dict(rows[mid-1], id=i) for i, mid in enumerate(sorted(ids), 2)]
 
 
 def only_menu(result):
@@ -222,18 +254,28 @@ def only_menu(result):
 
 def _link_photos(result):
     rows = result["messages"]
-    for order in result["orders"]:
+    orders = result["orders"]
+    menus = _daily_menus(rows, orders)
+    for order in orders:
         order["photo_ids"] = []
     for row in rows:
         if not row.get("photo_sha256") or row["photo_kind"] in DEVICES:
             continue
-        matches = []
-        if row["photo_kind"] == "餐食" and row["time"]:
-            menus = {m["id"] for m in _nearby(rows, row, 3) if menu_entry(m["text"])}
-            matches = [o for o in result["orders"] if menus.intersection(o["source_ids"])]
-        if not matches:
-            matches = [o for o in result["orders"] if row["id"] in o["context_ids"]
-                       and any(m["id"] in o["source_ids"] for m in _nearby(rows, row, 3))]
+        day = _day(row)
+        mid = _unique_menu(menus, day) if row["photo_kind"] == "餐食" else None
+        if mid is not None:
+            matches = [o for o in orders if mid in o["source_ids"]]
+        else:
+            # Multiple menus: retain the narrow sender/time match, never pick by day alone.
+            nearby = {m["id"] for m in _nearby(rows, row, 3) if _day(m) == day}
+            close = nearby.intersection(menus.get(day, ()))
+            matches = []
+            if row["photo_kind"] == "餐食" and row["time"] and len(close) == 1:
+                matches = [o for o in orders if close.intersection(o["source_ids"])]
+            if not matches:
+                matches = [o for o in orders if row["id"] in o["context_ids"]
+                           and o.get("category") != "备餐安排"
+                           and nearby.intersection(o["source_ids"])]
         if len(matches) == 1:
             matches[0]["photo_ids"].append(row["id"])
 

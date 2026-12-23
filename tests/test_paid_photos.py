@@ -65,6 +65,27 @@ class PaidPhotoTests(unittest.TestCase):
         self.assertFalse(worker.error)
         return worker.result
 
+    def test_distant_meal_and_monitor_go_to_separate_followups(self):
+        from work_orders import followup, followup_batch
+
+        menu, meal, monitor = self.rows
+        replies = [dict(menu, id=i, text=text) for i, text in enumerate(
+            ("明天米饭多带一碗", "今天太咸，明天做淡一点", "今日测量"), 2)]
+        self.rows = [menu, *replies, dict(monitor, id=5), dict(meal, id=6)]
+        self.api.side_effect = [reply("血压计", reading(128, 76, heart_rate=82)), reply("餐食")]
+        data = self.generate({5: self.approved[3], 6: self.approved[2]})
+        review = Review.create(self.root, data, photo_source=self.root)
+        self.assertEqual(review.order(1)["photo_ids"], [6])
+        self.assertEqual(review.data["vital_signs"][0]["source_id"], 5)
+        review.confirm(1)
+        review.confirm_vital(0)
+        day = followup.Day("示例群", "2026-02-01", 1, 1, "示例", (),
+                           vital_times=("2026-02-01T08:10:00.000+08:00",))
+        order, measurement = followup_batch.entries(Review.load(review.file), day)
+        self.assertFalse(order.blocked or measurement.blocked)
+        self.assertEqual(order.photos, (6,))
+        self.assertEqual(measurement.photos, (5,))
+
     def test_photo_results_precede_summary_and_values_follow_edits(self):
         values = reading(128, 76, heart_rate=82)
         self.api.side_effect = [reply("餐食"), reply("血压计", values)]

@@ -10,18 +10,39 @@ from capture import CHAT_BOTTOM, CHAT_TOP, CHAT_WIDTH, HEIGHT, pixels
 from report import BACKGROUND, _runs
 
 _CLOCK = r"(?:[01]?[0-9]|2[0-3]):[0-5][0-9]"
+_TIME = rf"(?:凌晨|早上|上午|中午|下午|晚上)?{_CLOCK}"
 _OLDER = re.compile(
-    r"(?:(?:昨天|前天|昨日|上?周[一二三四五六日天]|星期[一二三四五六日天])"
+    r"(?P<day>(?:昨天|前天|昨日|上?周[一二三四五六日天]|星期[一二三四五六日天])"
     r"|(?:(?:\d{4}年)?\d{1,2}月\d{1,2}[日号]|(?:\d{4}[./-])?\d{1,2}[./-]\d{1,2})"
     r"(?:(?:星期|周)[一二三四五六日天])?)"
-    rf"(?:(?:凌晨|早上|上午|中午|下午|晚上)?{_CLOCK})?"
+    rf"(?:{_TIME})?"
 )
+
+
+def message_day(label, export_day=None):
+    """Day key within one transcript, from the WeChat divider, never the menu body."""
+    text = unicodedata.normalize("NFKC", label).strip()
+    value = "".join(text.split())
+    if not value or value == "未显示时间":
+        return export_day
+    if value == "今天" or re.fullmatch(rf"(?:今天)?{_TIME}", value):
+        return export_day or "今天"
+    # Preserve the boundary in "4-1 18:30" so it cannot become "4-11 8:30".
+    numeric = re.fullmatch(rf"((?:\d{{4}}[./-])?\d{{1,2}}[./-]\d{{1,2}})\s+{_TIME}", text)
+    older = _OLDER.fullmatch(numeric[1] if numeric else value)
+    if not older:
+        return None
+    day = older["day"].replace("昨日", "昨天").replace("星期", "周").replace("周天", "周日")
+    numbers = re.findall(r"\d+", day)
+    if numbers:
+        return "-".join(n.zfill(2) for n in numbers)
+    return day
 
 
 def divider_kind(text):
     """Match the whole label. '昨天 17:35' must never match a bare clock."""
     value = "".join(unicodedata.normalize("NFKC", text).split())
-    if re.fullmatch(rf"(?:凌晨|早上|上午|中午|下午|晚上)?{_CLOCK}", value):
+    if re.fullmatch(_TIME, value):
         return "current"
     if _OLDER.fullmatch(value):
         return "older"

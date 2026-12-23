@@ -136,6 +136,65 @@ class EvidenceTests(unittest.TestCase):
         group, rows = intake.load_chat(self.excel, include_photos=True)
         return photo_review.analyze(intake.local_preview(group, rows), self.folder)
 
+    def test_only_menu_links_meals_before_and_after_but_never_another_day(self):
+        group, (menu, other, meal, device, _) = intake.load_chat(self.excel, include_photos=True)
+        self.scan.side_effect = [("餐食", None)] * 4 + [("待核对", None), ("血压计", None)]
+        rows = [dict(meal, time="昨天 晚上7:00"), dict(meal, time="上午6:30"),
+                *([other] * 30), menu, *([other] * 35),
+                dict(meal, time="下午5:00", sender="晚班"), dict(meal, time=""),
+                dict(meal, time="20:30"), device]
+        rows = [dict(m, id=i) for i, m in enumerate(rows, 1)]
+        data = photo_review.analyze(intake.local_preview(group, rows), self.folder)
+        self.assertEqual(data["orders"][0]["photo_ids"], [2, 69])
+
+    def test_multiple_dates_use_chat_day_not_date_written_in_menu(self):
+        group, (menu, _, meal, _, _) = intake.load_chat(self.excel, include_photos=True)
+        rows = [dict(menu, time="昨天 07:00"), dict(meal, time="昨日 10:30"),
+                dict(menu, time="上午7:00"), dict(meal, time="今天下午3:00"),
+                dict(menu, time="2月3日 星期二 08:00"), dict(meal, time="02月03号 12:00")]
+        rows = [dict(m, id=i) for i, m in enumerate(rows, 1)]
+        self.scan.side_effect = [("餐食", None)] * 3
+        data = photo_review.analyze(intake.local_preview(group, rows), self.folder)
+        self.assertEqual([o["photo_ids"] for o in data["orders"]], [[2], [4], [6]])
+
+    def test_two_menus_only_attach_unambiguous_nearby_meals(self):
+        group, (menu, other, meal, _, _) = intake.load_chat(self.excel, include_photos=True)
+        rows = [menu, meal, dict(meal, sender="其他人"), *([other] * 5),
+                dict(meal, time="11:45"), dict(menu, time="17:00"), dict(meal, time="17:00")]
+        rows = [dict(m, id=i) for i, m in enumerate(rows, 1)]
+        self.scan.side_effect = [("餐食", None)] * 4
+        data = photo_review.analyze(intake.local_preview(group, rows), self.folder)
+        self.assertEqual([o["photo_ids"] for o in data["orders"]], [[2], [11]])
+        # An omitted menu in a model response does not make the remaining one unique.
+        data["orders"].pop()
+        photo_review.complete(data, [])
+        self.assertEqual(data["orders"][0]["photo_ids"], [2])
+        with patch.object(intake, "load_chat", return_value=(group, rows)):
+            selected = photo_review.menu_context(self.excel, menu, [menu])
+        self.assertEqual(len(selected), 2)
+
+    def test_single_day_shortcut_includes_distant_meal_without_visible_clock(self):
+        from openpyxl import load_workbook
+
+        book = load_workbook(self.excel)
+        sheet = book.active
+        sheet["A2"] = "仅当日（2026-02-02）"
+        sheet["B4"] = "未显示时间"
+        sheet.insert_rows(6, 12)
+        for i in range(6, 18):
+            sheet.cell(i, 1, i)
+            sheet.cell(i, 5, "无关内容")
+        sheet["C18"] = "另一位"
+        book.save(self.excel)
+        book.close()
+        group, rows = intake.load_chat(self.excel, include_photos=True)
+        selected = photo_review.menu_context(self.excel, rows[0], intake.normalize(rows[:1]))
+        preview = intake.local_preview(group, selected)
+        data = photo_review.only_menu(photo_review.analyze(preview, self.folder))
+        self.assertEqual(data["orders"][0]["photo_ids"], [2])
+        self.assertEqual(data["messages"][1]["photo"], self.meal.name)
+        self.assertEqual(len(data["messages"]), 2)
+
     def test_photo_copy_and_independent_lifecycle(self):
         data = self.analyze()
         self.assertEqual([v["source_id"] for v in data["vital_signs"]], [4, 5])
@@ -203,12 +262,12 @@ class EvidenceTests(unittest.TestCase):
             self.meal.symlink_to(self.device)
             self.assertIsNone(photo_review.photo_path(self.folder, self.meal.name))
 
-    def test_missing_photo_skipped_and_no_cross_sender_link(self):
+    def test_missing_photo_skipped_and_other_sender_meal_links_to_only_menu(self):
         self.device.unlink()
         group, rows = intake.load_chat(self.excel, include_photos=True)
         rows[2]["sender"] = "另一位"
         result = photo_review.analyze(intake.local_preview(group, rows), self.folder)
-        self.assertEqual(result["orders"][0]["photo_ids"], [])
+        self.assertEqual(result["orders"][0]["photo_ids"], [3])
         self.assertEqual(result["messages"][3]["photo_kind"], "无法读取")
         self.assertEqual(len(result["vital_signs"]), 1)
 

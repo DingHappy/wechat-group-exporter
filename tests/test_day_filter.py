@@ -15,7 +15,7 @@ from PIL import Image
 
 from batch import Job, run_job
 from capture import CHAT_TOP, CHAT_WIDTH, HEIGHT
-from day_filter import DayFilter, divider_kind, dividers
+from day_filter import DayFilter, divider_kind, dividers, message_day
 from phone import Phone
 
 DAY = date(2026, 1, 1)
@@ -51,6 +51,17 @@ def sample():
 
 
 class DividerTests(unittest.TestCase):
+    def test_message_days_within_one_chat(self):
+        self.assertEqual(message_day("今天 下午3：05"), message_day("08:16"))
+        self.assertEqual(message_day("昨天 上午8:00"), message_day("昨日 17:00"))
+        self.assertNotEqual(message_day("昨天 08:16"), message_day("08:16"))
+        self.assertEqual(message_day("星期一"), message_day("周一 09:00"))
+        self.assertEqual(message_day("4-1 18:30"), message_day("4月1日 上午9:10"))
+        self.assertNotEqual(message_day("4-1 18:30"), message_day("4-11 8:30"))
+        self.assertEqual(message_day("未显示时间", "2026-04-01"), "2026-04-01")
+        self.assertIsNone(message_day("未显示时间"))
+        self.assertIsNone(message_day("上午9:99"))
+
     def test_only_bare_times_are_current(self):
         for text in ("08:16", "8：17", "上午10:02", "下午 3:05", "00:00", " ２３ : ５９ "):
             self.assertEqual(divider_kind(text), "current", text)
