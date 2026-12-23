@@ -10,6 +10,7 @@ from pathlib import Path
 from PIL import Image, ImageOps
 
 from local_ocr import LocalOCR
+from work_orders import wasu_photos
 from work_orders.meal_requests import menu_changes
 from work_orders.menu import menu_entry
 from work_orders.vitals import draft, from_message, reading, valid_heart_rate, valid_pressure
@@ -234,9 +235,12 @@ def _link_photos(result):
             matches[0]["photo_ids"].append(row["id"])
 
 
-def analyze(result, folder, notify=lambda _: None):
-    """Only operate on the local copy, after any text-only model call."""
+def analyze(result, folder, notify=lambda _: None, *, approved=None):
+    """Send only explicitly approved photo hashes. Unselected photos stay local."""
     rows = result["messages"]
+    approved = approved or {}
+    cloud_results = {}
+    offline = False
     items = []
     total = sum(bool(r.get("photo")) for r in rows)
     done = 0
@@ -248,18 +252,38 @@ def analyze(result, folder, notify=lambda _: None):
                     items.extend(draft(number, values, "文字") for values in from_message(row["text"]))
                 continue
             done += 1
-            notify(f"正在本机识别图片  {done} / {total}")
+            engine = "华数 DeepSeek" if number in approved and not offline else "本机"
+            notify(f"正在用{engine}识别图片  {done} / {total}")
             try:
                 data = image_bytes(folder, row["photo"])
             except (OSError, ValueError, Image.DecompressionBombError, SyntaxError, EOFError):
                 row["photo_kind"] = "无法读取"
                 continue
-            row["photo_sha256"] = hashlib.sha256(data).hexdigest()
+            digest = hashlib.sha256(data).hexdigest()
+            if number in approved and digest != approved[number]:
+                row["photo_kind"] = "无法读取"
+                row["photo_engine"] = "changed"
+                continue
+            row["photo_sha256"] = digest
             hint = " ".join(m["text"] for m in _nearby(rows, row, 1))
-            try:
-                kind, values = recognize(data, hint, reader)
-            except Exception:
-                kind, values = "待核对", None
+            if number in approved and digest not in cloud_results and not offline:
+                try:
+                    cloud_results[digest] = wasu_photos.recognize(data)
+                except RuntimeError:
+                    # Avoid multiplying failures or charges on a gateway error.
+                    offline = True
+                except (OSError, ValueError, SyntaxError, EOFError):
+                    cloud_results[digest] = None
+            remote = cloud_results.get(digest) if number in approved else None
+            if remote is not None:
+                kind, values = remote
+                row["photo_engine"] = "deepseek"
+            else:
+                row["photo_engine"] = "fallback" if number in approved else "local"
+                try:
+                    kind, values = recognize(data, hint, reader)
+                except Exception:
+                    kind, values = "待核对", None
             row["photo_kind"] = kind
             if values:
                 items.append(draft(number, values, "图片"))

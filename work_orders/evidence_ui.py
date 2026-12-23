@@ -1,11 +1,15 @@
 """Native photo and measurement review for a single local batch."""
-from functools import partial
+import hashlib
+import io
 import re
+from functools import partial
 
+from PIL import Image, ImageOps
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QIcon, QImageReader, QPixmap
+from PySide6.QtGui import QIcon, QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QFormLayout, QLineEdit, QVBoxLayout
 
+from work_orders.photo_review import image_bytes
 from work_orders.review_store import CONFIRMED
 from work_orders.review_widgets import ScrollList, button, divider, frame, label, row
 from work_orders.vitals import validate_reading
@@ -46,6 +50,72 @@ def picture_button(panel, source, *, large=False):
     control.setIconSize(preview.size())
     control.setToolTip("查看本机保存的照片")
     return control
+
+
+def approve_photos(panel, rows, folder):
+    """Bind each selection to the same file contents used for its thumbnail."""
+    dialog = QDialog(panel)
+    dialog.setWindowTitle("付费识别 · 核对上传内容")
+    count = sum(bool(msg.get("photo")) for msg in rows)
+    dialog.resize(560, min(260 + count * 102, 640, panel.screen().availableGeometry().height() - 70))
+    layout = QVBoxLayout(dialog)
+    layout.setContentsMargins(22, 18, 22, 18)
+    layout.setSpacing(12)
+    layout.addWidget(label("华数 DeepSeek V4.1 Flash", "title"))
+    layout.addWidget(label(
+        f"将向 token.wasu.cn 发送 {len(rows)} 条消息的正文、时间和发言人代号，以及勾选的照片。"
+        "文字和照片分开请求，按用量计费。照片可能含健康信息，请确认有权上传。", "lead", True))
+    scroll = ScrollList(8)
+    layout.addWidget(scroll, 1)
+    options = {}
+    for msg in rows:
+        if not msg.get("photo"):
+            continue
+        mid = msg["id"]
+        try:
+            data = image_bytes(folder, msg["photo"])
+            with Image.open(io.BytesIO(data)) as src:
+                src.thumbnail((108, 84))
+                small = ImageOps.exif_transpose(src).convert("RGB")
+            preview = QImage(small.tobytes(), small.width, small.height, small.width * 3,
+                             QImage.Format_RGB888).copy()
+            if preview.isNull():
+                raise ValueError
+        except (OSError, ValueError, Image.DecompressionBombError, SyntaxError, EOFError):
+            scroll.box.addWidget(label(f"消息 {mid:02d}   照片无法读取，不会上传", "muted"))
+            continue
+        line = row(scroll.box, 12)
+        check = QCheckBox()
+        check.setAccessibleName(f"将消息 {mid:02d} 的照片发送给华数")
+        check.setChecked(True)
+        options[mid] = (check, hashlib.sha256(data).hexdigest())
+        line.addWidget(check)
+        thumbnail = label("")
+        thumbnail.setFixedSize(112, 88)
+        thumbnail.setAlignment(Qt.AlignCenter)
+        thumbnail.setPixmap(QPixmap.fromImage(preview))
+        line.addWidget(thumbnail)
+        line.addWidget(label(f"消息 {mid:02d}   {msg['time']}\n{msg['sender']}", "body", True), 1)
+    layout.addWidget(label("取消勾选的照片只在本机识别。结果先保存为待核实草稿。", "tip", True))
+    foot = row(layout)
+    foot.addStretch()
+    foot.addWidget(button("取消", dialog.reject))
+    confirm = button("", dialog.accept, "action")
+    foot.addWidget(confirm)
+
+    def update_count():
+        count = sum(check.isChecked() for check, _ in options.values())
+        confirm.setText(f"识别文字和 {count} 张照片" if count else "仅上传文字")
+
+    for check, _ in options.values():
+        check.toggled.connect(update_count)
+    update_count()
+    try:
+        if dialog.exec() != QDialog.Accepted:
+            return None
+        return {mid: digest for mid, (check, digest) in options.items() if check.isChecked()}
+    finally:
+        dialog.deleteLater()
 
 
 def choose_photos(panel, number):

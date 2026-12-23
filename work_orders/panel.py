@@ -25,7 +25,9 @@ import crm_ui
 from chat_history import exports
 from work_orders import followup_batch, intake, photo_review
 from work_orders.followup_ui import FollowupDialog
-from work_orders.evidence_ui import choose_photos, measurement_form, picture_button, vital_card
+from work_orders.evidence_ui import (
+    approve_photos, choose_photos, measurement_form, picture_button, vital_card,
+)
 from work_orders.review_store import CONFIRMED, FILENAME, Review, history
 from work_orders.review_widgets import (
     THEME,
@@ -48,12 +50,14 @@ from work_orders.review_widgets import (
 class Generate(QThread):
     progress = Signal(str)
 
-    def __init__(self, group, rows, folder=None, *, local=False, menu_only=False, online=False):
+    def __init__(self, group, rows, folder=None, *, local=False, menu_only=False, online=False,
+                 approved=None):
         super().__init__()
         self.group = group
         self.rows = [dict(row) for row in rows]
         self.folder = folder
         self.local = local
+        self.approved = {} if local else dict(approved or {})
         self.menu_only = menu_only
         self.online = online
         self.match_note = ""
@@ -67,7 +71,8 @@ class Generate(QThread):
             else:
                 answer, meta = intake.ask(self.rows)
                 result = intake.prepare(self.group, self.rows, answer, meta)
-            self.result = photo_review.analyze(result, self.folder, self.progress.emit)
+            self.result = photo_review.analyze(result, self.folder, self.progress.emit,
+                                               approved=self.approved)
             if self.menu_only:
                 self.result = photo_review.only_menu(self.result)
             if self.online and self.result.get("vital_signs"):
@@ -192,7 +197,6 @@ class OrderDialog(QWidget):
         self.open_folder = button("打开目录", self.show_folder, "link")
         self.dismiss = button("返回首页" if self.parent() is not None else "关闭", self.reject)
         self.generate = button("付费识别", self.start, "primary")
-        self.generate.setToolTip("华数 DeepSeek 分析聊天文字。下载的照片和仪表读数仍在本机识别。")
         self.local = button("本地识图与测量", lambda: self.start(local=True), "soft")
         self.local.setToolTip("在本机免费提取菜单、相关回复和仪表读数。餐食照片可以在工单中关联。")
         for w in (self.undo, self.open_folder, self.dismiss, self.local, self.generate, self.followup):
@@ -236,12 +240,12 @@ class OrderDialog(QWidget):
             ("消息范围", "每次分析一个群，最多 500 条、6 万字。"),
             ("本地识图与测量", "免费提取菜单、相关回复、体温、血压和心率。导入 Excel 时请保留旁边的「图片」文件夹。餐食照片可在工单中关联。"),
             ("核对测量", "每次测量单独保存。对照原图确认，未测项目留空。"),
-            ("付费识别", "点击「付费识别」会将正文、时间和发言人代号发至华数 DeepSeek V4.1 Flash，按用量计费。请先检查个人信息。"),
+            ("付费识别", "华数 DeepSeek V4.1 Flash 分析消息正文、时间、发言人代号和勾选的照片。按用量计费，请先核对个人信息。"),
             ("本地核对", "群名作为客户，按提出需求的原话填写群昵称。可在工单中修改，核对后可单独提交跟进。")):
             notes.addWidget(label(title, "name"))
             notes.addWidget(label(desc, "lead", True))
         notes.addStretch()
-        notes.addWidget(label("DeepSeek 只分析聊天文字。两种方式都在本机识别仪表照片。", "tip", True))
+        notes.addWidget(label("付费识别前可预览并取消勾选照片。选择本地识图时不上传消息和图片。", "tip", True))
 
     def _build_review(self):
         self.review_page = QWidget()
@@ -392,6 +396,8 @@ class OrderDialog(QWidget):
         self.generate.setText("重试本地保存" if self.unsaved is not None else
                               "识别中…" if busy else
                               "本地生成备餐工单" if local_menu else "付费识别")
+        self.generate.setToolTip("仅在本机处理" if local_menu or self.unsaved is not None else
+                                 "华数 DeepSeek 识别聊天文字和勾选的照片，按用量计费。")
         self.generate.setEnabled(not saved and not busy and (
             self.unsaved is not None or bool(self.group.text().strip() and self.editor.toPlainText().strip())))
         self.open_folder.setVisible(saved)
@@ -478,7 +484,8 @@ class OrderDialog(QWidget):
         if self.menu_only or (len(rows) == 1 and intake.menu_entry(rows[0]["text"])):
             self.info.setText("已识别出完整菜单，可在本机生成一张备餐工单。")
         else:
-            self.info.setText("本地识图免费。付费识别会发送消息正文、时间和发言人代号，图片留在本机。")
+            self.info.setText(f"付费识别会先预览 {images} 张照片，可取消勾选。" if images else
+                              "本地识图免费。付费识别将正文、时间和发言人代号发送给华数。")
         self.update_buttons()
 
     def start(self, *, local=False):
@@ -498,8 +505,15 @@ class OrderDialog(QWidget):
             self.info.setText(str(exc))
             return
         local = local or self.menu_only
+        approved = {}
+        if not local and any(r.get("photo") for r in rows):
+            approved = approve_photos(self, rows, self.photo_source)
+            if approved is None:
+                self.info.setText("已取消本次识别，未发送文字或照片。")
+                return
         self.worker = Generate(self.group.text().strip(), rows, self.photo_source,
-                               local=local, menu_only=self.menu_only, online=self.online)
+                               local=local, menu_only=self.menu_only, online=self.online,
+                               approved=approved)
         self.worker.progress.connect(self.info.setText)
         self.worker.finished.connect(self.done_generating)
         self.update_buttons()
@@ -517,8 +531,8 @@ class OrderDialog(QWidget):
         self.unsaved = worker.result
         self.save_result()
         if self.review and worker.match_note:
-            hint = self.info.text() if self.info.text().startswith("有 ") else ""
-            self.info.setText(worker.match_note + hint)
+            hint = self.info.text() if any(m.get("photo") for m in self.review.data["messages"]) else ""
+            self.info.setText("  ".join(filter(None, (worker.match_note, hint))))
 
     def save_result(self):
         try:
@@ -564,8 +578,17 @@ class OrderDialog(QWidget):
                      (m.get("photo_kind") in photo_review.DEVICES and not any(
                          v["source_id"] == m["id"] for v in item.data.get("vital_signs", [])))
                      for m in item.data["messages"])
-        self.info.setText(f"有 {unread} 张图片需人工核对，可在左侧补录测量。" if unread else
-                          "仅保存在本机  ·  点击照片查看原图，确认前请核对读数。")
+        engines = [m.get("photo_engine") for m in item.data["messages"]]
+        notes = []
+        if "deepseek" in engines:
+            notes.append(f"DeepSeek 已识别 {engines.count('deepseek')} 张照片")
+        if "fallback" in engines:
+            notes.append(f"{engines.count('fallback')} 张未获华数结果，已改用本机")
+        if "changed" in engines:
+            notes.append("已跳过预览后变更的照片")
+        if unread:
+            notes.append(f"有 {unread} 张图片需人工核对，可在左侧补录测量。")
+        self.info.setText(" · ".join(notes) or "仅保存在本机  ·  点击照片查看原图，确认前请核对读数。")
 
     def render_chat(self):
         self.links.clear()
@@ -578,7 +601,10 @@ class OrderDialog(QWidget):
             i = msg["id"]
             view, bubble = message_view(msg, self.links[i], self.jump_order)
             if msg.get("photo"):
-                bubble.setText("聊天图片" if msg.get("photo_sha256") else "原图不可用，请对照导出记录")
+                source = {"deepseek": "DeepSeek", "local": "本机识别", "fallback": "华数未返回结果，改用本机"}
+                engine = source.get(msg.get("photo_engine"), "")
+                caption = f"聊天图片  ·  {engine}" if engine else "聊天图片"
+                bubble.setText(caption if msg.get("photo_sha256") else "原图不可用，请对照导出记录")
                 line = row(view.layout(), 5)
                 line.addWidget(picture_button(self, i))
                 line.addWidget(button("补录测量", lambda n=i: measurement_form(self, source=n), "link"))
