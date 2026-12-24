@@ -123,6 +123,23 @@ class MultiReviewTests(TestCase):
         self.chat.assert_not_called()
         self.vision.assert_not_called()
 
+    def test_progress_counts_completed_photos_before_summary_and_local_save(self):
+        self.add_photos(self.groups[1], "green", "blue")
+        self.prepare_batch()
+        worker = Recognition({1: self.groups[1]}, self.root, True)
+        stages = []
+        worker.progress.connect(lambda *args: stages.append(args))
+        worker.run()
+        self.assertNotIsInstance(worker.results[1], str)
+        self.assertEqual([(pos, n) for pos, n, _ in stages],
+                         [(1, 0), (1, 0), (1, 1), (1, 2), (1, 2)])
+        self.assertIn("1 / 2", stages[1][2])
+        self.assertIn("2 / 2", stages[2][2])
+        self.assertIn("提取工单", stages[3][2])
+        self.assertIn("保存", stages[4][2])
+        self.assertEqual(self.vision.call_count, 2)
+        self.chat.assert_called_once()
+
     def test_paid_one_click_includes_all_linked_originals_by_group(self):
         files = self.add_photos(self.groups[0], "green", "blue", None)
         files += self.add_photos(self.groups[1], "red")

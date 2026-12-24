@@ -280,13 +280,18 @@ def _link_photos(result):
             matches[0]["photo_ids"].append(row["id"])
 
 
-def collect(rows, folder, notify=lambda _: None, *, approved=None):
+def photo_count(rows):
+    """Count photo rows attempted, including duplicates and unreadable files."""
+    return sum(bool(row.get("photo")) for row in rows)
+
+
+def collect(rows, folder, notify=lambda _: None, *, approved=None, photo_progress=None):
     """Send only explicitly approved photo hashes. Unselected photos stay local."""
     approved = approved or {}
     cloud_results = {}
     offline = False
     items = []
-    total = sum(bool(r.get("photo")) for r in rows)
+    total = photo_count(rows)
     done = 0
     with LocalOCR() as reader:
         for row in rows:
@@ -297,7 +302,11 @@ def collect(rows, folder, notify=lambda _: None, *, approved=None):
                 continue
             done += 1
             engine = "华数 DeepSeek" if number in approved and not offline else "本机"
-            notify(f"正在用{engine}识别图片  {done} / {total}")
+            message = f"正在用{engine}识别图片  {done} / {total}"
+            if photo_progress:
+                photo_progress(message, done - 1)
+            else:
+                notify(message)
             try:
                 data = image_bytes(folder, row["photo"])
             except (OSError, ValueError, Image.DecompressionBombError, SyntaxError, EOFError):

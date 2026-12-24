@@ -332,7 +332,8 @@ def load_groups(root, ids, outcomes=None, names=(), *, resume=None):
     return groups, saved
 
 
-def generate(g, destination, *, cloud=False, run_id=None, notify=lambda _: None):
+def generate(g, destination, *, cloud=False, run_id=None, notify=lambda _: None,
+             progress=None):
     from work_orders.panel import Generate
 
     if not g.rows or hashlib.sha256(g.path.read_bytes()).hexdigest() != g.key:
@@ -345,7 +346,7 @@ def generate(g, destination, *, cloud=False, run_id=None, notify=lambda _: None)
         online=False,
         approved=g.originals if cloud else None,
     )
-    worker.progress.connect(notify)
+    worker.progress.connect(progress or (lambda message, _: notify(message)))
     worker.run()
     if worker.error or worker.result is None:
         raise ValueError(worker.error or "未生成结果。")
@@ -355,4 +356,6 @@ def generate(g, destination, *, cloud=False, run_id=None, notify=lambda _: None)
     data.update(batch_source=g.key, batch_engine="华数" if cloud else "本机")
     if run_id:
         data["batch_run"] = run_id
+    if progress:
+        progress("正在保存本机草稿…", photo_review.photo_count(g.rows))
     return Review.create(destination, data, photo_source=g.path.parent)

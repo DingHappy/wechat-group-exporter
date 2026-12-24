@@ -49,7 +49,8 @@ from work_orders.review_widgets import (
 
 
 class Generate(QThread):
-    progress = Signal(str)
+    # Stage description and number of photo rows already processed.
+    progress = Signal(str, int)
 
     def __init__(self, group, rows, folder=None, *, local=False, menu_only=False, online=False,
                  approved=None):
@@ -67,10 +68,11 @@ class Generate(QThread):
 
     def run(self):
         try:
-            items = photo_review.collect(self.rows, self.folder, self.progress.emit,
-                                         approved=self.approved)
+            items = photo_review.collect(self.rows, self.folder, approved=self.approved,
+                                         photo_progress=self.progress.emit)
+            photos = photo_review.photo_count(self.rows)
             self.progress.emit("正在整理工单和测量摘要…" if self.local else
-                               f"正在用华数总结 {len(self.rows)} 条消息并提取工单…")
+                               f"正在用华数总结 {len(self.rows)} 条消息并提取工单…", photos)
             if self.local:
                 result = intake.local_preview(self.group, self.rows)
             else:
@@ -80,7 +82,7 @@ class Generate(QThread):
             if self.menu_only:
                 self.result = photo_review.only_menu(self.result)
             if self.online and self.result.get("vital_signs"):
-                self.progress.emit("正在按完整群名匹配潜客 ID…")
+                self.progress.emit("正在按完整群名匹配潜客 ID…", photos)
                 try:
                     lead = crm.lookup(self.result["customer_name"])
                 except crm.CrmError as exc:

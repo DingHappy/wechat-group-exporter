@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
+from threading import Event
 from unittest import TestCase
 from unittest.mock import patch
 
@@ -14,6 +15,8 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
 from ui import Window, Worker
+from work_orders import intake
+from work_orders.batch_page import Recognition
 
 
 class ResultsTests(TestCase):
@@ -170,6 +173,71 @@ class ResultsTests(TestCase):
         self.app.processEvents()
         self.assertIsNone(page.worker)
         self.assertTrue(self.host.nav.isEnabled())
+
+    def test_recognition_banner_tracks_selected_groups_and_failure(self):
+        page = self.export()
+        page.groups[0].rows[0]["photo"] = "1.jpg"
+        page.groups[0].rows[1]["photo"] = "2.jpg"
+        with patch.object(Recognition, "start"):
+            page.identify.click()
+        self.app.processEvents()
+        banner = page.waiting
+        self.assertTrue(banner.isVisible())
+        self.assertFalse(page.recognition_actions.isVisible())
+        self.assertEqual(banner.bar.maximum(), 4)
+        self.assertEqual(banner.bar.value(), 0)
+        self.assertGreaterEqual(banner.bar.height(), 12)
+        self.assertTrue(banner.bar.animation.isActive())
+        self.assertEqual(page.queue_labels[0].text(), "识别中")
+        self.assertEqual(page.queue_labels[1].text(), "排队中")
+        page.worker.progress.emit(1, 1, "正在识别图片  2 / 2")
+        self.assertEqual(banner.bar.value(), 1)
+        self.assertIn("2 / 2", banner.stage.text())
+        page.worker.progress.emit(1, 2, "正在整理工单和测量摘要…")
+        self.assertEqual(banner.bar.value(), 2)
+        page.worker.group_finished.emit(1, False)
+        page.worker.progress.emit(2, 0, "正在读取聊天记录…")
+        self.assertEqual(page.queue_labels[0].text(), "识别失败")
+        self.assertEqual(page.queue_labels[1].text(), "识别中")
+        self.assertEqual(banner.name.toolTip(), self.names[1])
+        self.assertEqual(banner.bar.value(), 3)
+        page.recognized()
+        self.assertFalse(banner.isVisible())
+        self.assertTrue(self.host.nav.isEnabled())
+
+    def test_text_only_detail_waits_for_current_group_then_stops(self):
+        page = self.export()
+        page.compare_tab.click()
+        page.engine_choice.setCurrentIndex(1)
+        started, release = Event(), Event()
+        original = intake.local_preview
+
+        def pause(*args):
+            started.set()
+            release.wait(5)
+            return original(*args)
+
+        with patch.object(intake, "local_preview", side_effect=pause):
+            page.identify.click()
+            try:
+                self.assertTrue(started.wait(4))
+                self.app.processEvents()
+                self.assertTrue(page.waiting.isVisible())
+                self.assertIn("摘要", page.waiting.stage.text())
+                self.assertEqual(page.waiting.bar.maximum(), 2)
+                self.assertEqual(page.waiting.bar.value(), 0)
+                page.waiting.stop.click()
+                self.assertTrue(page.worker.isInterruptionRequested())
+                self.assertFalse(page.waiting.stop.isEnabled())
+            finally:
+                release.set()
+                self.assertTrue(page.worker.wait(10000))
+        self.app.processEvents()
+        self.assertIsNone(page.worker)
+        self.assertIsNotNone(page.groups[0].review)
+        self.assertIsNone(page.groups[1].review)
+        self.assertTrue(self.host.nav.isEnabled())
+        self.assertFalse(page.grid)
 
     def test_confirm_from_both_views_and_restore(self):
         page = self.export()

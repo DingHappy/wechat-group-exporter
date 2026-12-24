@@ -3,8 +3,15 @@
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QSize, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QImageReader, QPixmap
+from PySide6.QtCore import QElapsedTimer, QSize, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import (
+    QColor,
+    QImageReader,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPixmap,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -14,6 +21,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QProgressBar,
     QPushButton,
     QRadioButton,
     QScrollArea,
@@ -29,6 +37,7 @@ from work_orders import evidence_ui, health_sync
 from work_orders import followup_batch as fb
 from work_orders import multi_review as model
 from work_orders.followup_ui import EntryCard
+from work_orders.photo_review import photo_count
 from work_orders.review_widgets import THEME, EditForm, icon
 
 ACCENT = "#008367"
@@ -172,10 +181,14 @@ class Snippet(QLabel):
         self.elide = Qt.ElideRight
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
 
-    def resizeEvent(self, event):
+    def set_words(self, words):
+        self.setToolTip(words)
         self.setText(
-            self.fontMetrics().elidedText(self.toolTip(), self.elide, max(25, event.size().width() - 8))
+            self.fontMetrics().elidedText(words, self.elide, max(25, self.width() - 8))
         )
+
+    def resizeEvent(self, event):
+        self.set_words(self.toolTip())
         super().resizeEvent(event)
 
 
@@ -221,7 +234,8 @@ def short(lay, words, size=14, bold=True, grow=1, *, name=False):
 
 
 class Recognition(QThread):
-    progress = Signal(str)
+    progress = Signal(int, int, str)
+    group_finished = Signal(int, bool)
 
     def __init__(self, groups, dest, cloud):
         super().__init__()
@@ -235,20 +249,127 @@ class Recognition(QThread):
         for position, (i, g) in enumerate(self.groups.items(), 1):
             if self.isInterruptionRequested():
                 break
-            prefix = f"{position} / {len(self.groups)}　{g.name}　"
-            self.progress.emit(prefix + "正在识别…")
+            self.progress.emit(position, 0, "正在读取聊天记录…")
             try:
                 self.results[i] = model.generate(
                     g,
                     self.dest,
                     cloud=self.cloud,
                     run_id=run_id,
-                    notify=lambda message, p=prefix: self.progress.emit(p + message),
+                    progress=lambda message, completed, pos=position: self.progress.emit(
+                        pos, completed, message
+                    ),
                 )
             except (ValueError, RuntimeError) as exc:
                 self.results[i] = str(exc)
             except Exception:
                 self.results[i] = "未能保存本机草稿，请检查文件及权限。"
+            self.group_finished.emit(position, not isinstance(self.results[i], str))
+
+
+class RecognitionBar(QProgressBar):
+    """Solid fill for finished steps, moving highlight only in the current step."""
+
+    def __init__(self, steps):
+        super().__init__()
+        self.setAccessibleName("识别进度")
+        self.setTextVisible(False)
+        self.setFixedHeight(14)
+        self.setRange(0, steps)
+        self.setValue(0)
+        self.clock = QElapsedTimer()
+        self.clock.start()
+        self.animation = QTimer(self, interval=40)
+        self.animation.timeout.connect(self.update)
+        self.animation.start()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        track = QPainterPath()
+        track.addRoundedRect(self.rect().toRectF(), 7, 7)
+        painter.setClipPath(track)
+        painter.fillRect(self.rect(), QColor("#D6E7E4"))
+        unit = self.width() / self.maximum()
+        left = round(self.value() * unit)
+        painter.fillRect(0, 0, left, self.height(), QColor(ACCENT))
+        if self.value() < self.maximum():
+            span = min(220, unit)
+            x = left - span + (unit + span) * (self.clock.elapsed() % 1600) / 1600
+            pulse = QLinearGradient(x, 0, x + span, 0)
+            pulse.setColorAt(0, QColor("#70CBB6"))
+            pulse.setColorAt(0.5, QColor("#008367"))
+            pulse.setColorAt(1, QColor("#70CBB6"))
+            painter.fillRect(left, 0, round(unit), self.height(), pulse)
+
+
+class RecognitionProgress(QFrame):
+    """Keep the active group and stage visible above either results view."""
+
+    def __init__(self, worker, rows):
+        super().__init__()
+        self.setObjectName("recognitionProgress")
+        self.setStyleSheet(
+            "QFrame#recognitionProgress {background:#FFFFFF; border-bottom:1px solid #CADFD9;}"
+        )
+        self.groups = list(worker.groups.values())
+        self.rows = [rows.get(i) for i in worker.groups]
+        for status in self.rows:
+            if status is not None:
+                status.show()
+        self.offsets = [0]
+        for group in self.groups:
+            # Each photo and the final group summary are separate steps.
+            self.offsets.append(self.offsets[-1] + photo_count(group.rows) + 1)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 15, 22, 17)
+        layout.setSpacing(10)
+        _, line = h(layout, 11)
+        self.counter = chip(line, "")
+        self.name = short(line, "", 16, name=True)
+        self.elapsed = label(line, "已用时 00:00", 13, MID)
+        self.stop = btn(line, "完成当前群后停止", self.request_stop, "soft")
+        self.stop.clicked.connect(worker.requestInterruption)
+        self.bar = RecognitionBar(self.offsets[-1])
+        layout.addWidget(self.bar)
+        _, line = h(layout, 10)
+        self.stage = label(line, "", 16, TEAL, True, grow=1)
+        self.counts = label(line, "", 13, MID)
+        self.timer = QTimer(self, interval=1000)
+        self.timer.timeout.connect(self.refresh_time)
+        self.timer.start()
+        self.show_step(1, 0, "正在读取聊天记录…")
+        worker.progress.connect(self.show_step)
+        worker.group_finished.connect(self.finish_group)
+
+    def request_stop(self):
+        self.stop.setEnabled(False)
+        self.stop.setText("本群完成后将停止")
+
+    def refresh_time(self):
+        minutes, seconds = divmod(self.bar.clock.elapsed() // 1000, 60)
+        self.elapsed.setText(f"已用时 {minutes:02}:{seconds:02}")
+
+    def finish_group(self, position, success):
+        status = self.rows[position - 1]
+        if status is not None:
+            status.setText("已识别" if success else "识别失败")
+            status.setStyleSheet(f"color:{TEAL if success else ORANGE};font-weight:600;")
+
+    def show_step(self, position, completed, message):
+        group = self.groups[position - 1]
+        status = self.rows[position - 1]
+        if status is not None and status.text() != "识别中":
+            status.setText("识别中")
+            status.setStyleSheet(
+                "color:white;background:#00775F;border-radius:6px;padding:4px 10px;font-weight:600;"
+            )
+        self.counter.setText(f"第 {position} / {len(self.groups)} 群")
+        self.name.set_words(group.name)
+        self.counts.setText(f"{len(group.rows)} 条消息   ·   {group.photos} 张原图")
+        self.stage.setText(message)
+        self.bar.setAccessibleDescription(f"{self.counter.text()}  {group.name}  {message}")
+        self.bar.setValue(self.offsets[position - 1] + completed)
 
 
 class BatchPage(QDialog):
@@ -401,6 +522,7 @@ class BatchPage(QDialog):
             old.hide()
             old.deleteLater()
         self.surface, r = box(self.root, grow=1)
+        self.queue_labels = {}
         self.commit = None
         self._header(r)
         if self.phase < 2:
@@ -1197,10 +1319,8 @@ class BatchPage(QDialog):
         self.worker = Recognition(chosen, self.destination, self.cloud)
         self.worker.finished.connect(self.recognized)
         self.surface.setEnabled(False)
-        self.waiting, bar = h(self.root, 12, 16, "background:white;")
-        self.progress_label = label(bar, "正在识别…", 14, TEAL, True, grow=1)
-        self.worker.progress.connect(self.progress_label.setText)
-        btn(bar, "完成当前群后停止", self.worker.requestInterruption, "soft")
+        self.waiting = RecognitionProgress(self.worker, self.queue_labels)
+        self.root.insertWidget(0, self.waiting)
         self.worker.start()
 
     def recognized(self):

@@ -292,7 +292,7 @@ class ResultsPage(BatchPage):
         if ready:
             _, panel = box(cards, margin=(18, 12, 18, 7), style=PANEL)
             _, line = h(panel, 9, (0, 0, 0, 8))
-            label(line, "待识别", 16, INK, True)
+            self.queue_heading = label(line, "待识别", 16, INK, True)
             chip(line, str(len(ready)))
             normal = [i for i in ready if not self.groups[i].warning]
             if normal:
@@ -320,6 +320,8 @@ class ResultsPage(BatchPage):
                 label(
                     line, f"{len(group.rows)} 条消息　 {group.photos} 张原图", 13, MID
                 )
+                self.queue_labels[i] = chip(line, "排队中", "mute")
+                self.queue_labels[i].hide()
                 btn(line, "查看聊天", lambda n=i: self.open_item(n), "link", "chat")
         for i in ids:
             if self.groups[i].review:
@@ -497,6 +499,9 @@ class ResultsPage(BatchPage):
         if self.worker or not self.exports:
             return
         self.busy_changed.emit(True)
+        self.recognition_actions.hide()
+        if self.queue_labels:
+            self.queue_heading.setText("识别队列")
         self.source = self.source_row = None
         super().recognize()
 
@@ -518,7 +523,7 @@ class ResultsPage(BatchPage):
     def footer(self, root):
         if self.phase >= 2:
             return super().footer(root)
-        _, bar = h(
+        self.recognition_actions, bar = h(
             root, 11, (20, 12, 20, 12), "background:white;border-top:1px solid #DDE7E5;"
         )
         _, notes = box(bar, gap=5, grow=1)
