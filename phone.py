@@ -5,9 +5,12 @@ from __future__ import annotations
 import base64
 import io
 import re
+import struct
 import subprocess
 import threading
+import time
 import unicodedata
+import zlib
 from collections.abc import Callable, Iterable
 from datetime import date
 
@@ -20,6 +23,7 @@ SEARCH = "com.tencent.mm.plugin.fts.ui.FTSMainUI"
 IME_PACKAGE = "io.github.groupchat.exportime"
 IME = IME_PACKAGE + "/.ExportIme"
 CHAT = "com.tencent.mm.ui.chatting.ChattingUI"
+GALLERY = "com.tencent.mm.ui.chatting.gallery.ImageGalleryUI"
 # Keep the exact component for _require, including when returning from the gallery.
 CHAT_PAGES = (MAIN, CHAT, "com.tencent.mm.ui.chatting.variants.ChattingMainUI")
 TITLE = (155, 143, 1005, 279)
@@ -35,6 +39,21 @@ class GroupNeedsReview(RuntimeError):
 
 class PageChanged(RuntimeError):
     """WeChat changed screens during a guarded interaction."""
+
+
+def _compressed_screen(data: bytes, size: tuple[int, int]) -> Image.Image:
+    """Read a lossless Android screencap with a known size and RGBA pixel layout."""
+    length = size[0] * size[1] * 4
+    stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    raw = stream.decompress(data, length + 17)
+    header = len(raw) - length
+    if not stream.eof or stream.unused_data or header not in (12, 16):
+        raise ValueError("截图数据不完整")
+    if struct.unpack_from("<III", raw) != (*size, 1):
+        raise ValueError("截图格式或分辨率已变化")
+    if header == 16 and struct.unpack_from("<I", raw, 12)[0] not in (0, 1):
+        raise ValueError("截图色彩格式不支持")
+    return Image.frombytes("RGB", size, raw[header:], "raw", "RGBX")
 
 
 def _normal(text: str) -> str:
@@ -257,6 +276,8 @@ class Phone:
         self._target = ""
         self._tools = None
         self.screen_size = None
+        self._png_seconds = 0.0
+        self._gzip_available = True
 
     def _wait(self, delay: float = 0) -> None:
         if self.stop.wait(delay):
@@ -305,6 +326,8 @@ class Phone:
         self.serial = ""
         self._activity = ""
         self.screen_size = None
+        self._png_seconds = 0.0
+        self._gzip_available = True
         serial = self._run("-d", "get-serialno").decode(errors="replace").strip()
         if not serial or serial == "unknown":
             raise RuntimeError("请连接一台安卓手机并允许 USB 调试。")
@@ -331,8 +354,27 @@ class Phone:
         if not expected or self._focus() != expected:
             raise PageChanged("手机页面发生变化，请保持微信在前台。" + RETRY)
 
-    def _screen(self, activity: str) -> Image.Image:
+    def _read_screen(self, activity: str) -> Image.Image:
         self._require(activity)
+        # Use the lossless transport only after attaching to a chat. The gallery
+        # and its menu are particularly expensive to encode as full-screen PNGs.
+        if (self._gzip_available and self._png_seconds >= 0.30 and self.screen_size
+                and self._activity and self._title is not None
+                and activity in (self._activity, GALLERY)):
+            started = time.monotonic()
+            try:
+                data = self._device("exec-out", "screencap | gzip -1")
+                image = _compressed_screen(data, self.screen_size)
+            except (ValueError, zlib.error, RuntimeError):
+                self._gzip_available = False
+                self._require(activity)
+            else:
+                # Compare only like-for-like screens, never a full photo against
+                # a mostly blank chat.
+                if activity == self._activity and time.monotonic() - started > self._png_seconds * 1.2:
+                    self._gzip_available = False
+                return image
+        started = time.monotonic()
         data = self._device("exec-out", "screencap", "-p")
         try:
             with Image.open(io.BytesIO(data)) as screenshot:
@@ -343,11 +385,16 @@ class Phone:
                     raise RuntimeError("设备分辨率已变化，请重新检测连接。")
                 self.screen_size = screenshot.size
                 image = screenshot.convert("RGB")
-                if image.size != SIZE:
-                    image = image.resize(SIZE, Image.Resampling.BILINEAR)
-                    image.info["rescaled"] = True
+                self._png_seconds = time.monotonic() - started
         except OSError as error:
             raise RuntimeError("截图失败，请解锁手机并保持微信在前台。") from error
+        return image
+
+    def _screen(self, activity: str) -> Image.Image:
+        image = self._read_screen(activity)
+        if image.size != SIZE:
+            image = image.resize(SIZE, Image.Resampling.BILINEAR)
+            image.info["rescaled"] = True
         return image
 
     def _capture(self, activity: str) -> Image.Image:

@@ -2,6 +2,7 @@
 
 import json
 import shutil
+import time
 import zlib
 from collections import Counter, defaultdict
 
@@ -13,11 +14,12 @@ CHAT_BOTTOM = 2278
 CHAT_WIDTH = 1124
 HEIGHT = CHAT_BOTTOM - CHAT_TOP
 
-# An Android swipe can coast well beyond the requested distance. Leave
-# roughly half the viewport as overlap even when the list keeps moving.
+# Start with a conservative swipe to check how far the list coasts.
 HISTORY_STEP = 555
 HISTORY_DURATION_MS = 765
 HISTORY_SETTLE_SECONDS = 1.30
+HISTORY_FAST_SECONDS = 0.32
+HISTORY_FAST_DURATION_MS = 500
 
 
 class AlignmentError(RuntimeError):
@@ -62,16 +64,15 @@ def _rescaled_offset(first, second, stationary=None):
     # Reject weak matches and repeated runs with another plausible alignment.
     alternative = score[abs(shifts - shifts[best]) > 3].max()
     shift = int(shifts[best])
-    if score[best] - alternative <= 0.012:
-        return None
-    if score[best] >= 0.98:
+    unique = score[best] - alternative > 0.012
+    if unique and score[best] >= 0.98:
         return shift
-    if stationary is None or score[best] < 0.70:
+    if stationary is None:
         return None
 
     # A moving sticker can spoil an otherwise unique match. Verify the same
     # displacement using only rows that were stable between stationary frames.
-    if shift == 0 and _motion_mask(first, second) is not None:
+    if unique and score[best] >= 0.70 and shift == 0 and _motion_mask(first, second) is not None:
         # At the top, one sticker can pause while another keeps moving.
         # Require identical textured rows across three captures and both
         # ends of the viewport. A transient overscroll cannot satisfy this.
@@ -84,9 +85,28 @@ def _rescaled_offset(first, second, stationary=None):
     moving = _motion_mask(first, stationary)
     if moving is None:
         return None
+    stable_rows = ~moving[:, 165:965].any(axis=1)
+    if not unique or score[best] < .70:
+        # An animated sticker can dominate the score. Re-rank *all* possible
+        # joins with the same stationary rows on both sides. Do not infer the
+        # top of the chat or a corrective swipe from a masked match.
+        if score[best] >= .98 or stable_rows.all():
+            return None
+        masked = a * stable_rows[:, None]
+        dots = sum(np.correlate(x, y, mode="full") for x, y in zip(masked.T, b.T))
+        energy = np.r_[0, np.square(masked).sum(axis=1).cumsum(dtype=np.float64)]
+        energy_a = energy[height - start_b] - energy[start_a]
+        energy_b = np.correlate(stable_rows.astype(np.float64), np.diff(bb), mode="full")
+        score = 2 * dots / np.maximum(1, energy_a + energy_b)
+        score[(height - abs(shifts) < 235) | (np.minimum(energy_a, energy_b) < 2e5)] = 0
+        best = score.argmax()
+        shift = int(shifts[best])
+        alternative = score[abs(shifts - shift) > 3].max()
+        if not 40 <= shift <= height * .64 or score[best] - alternative <= .024:
+            return None
     i, j = max(0, shift), max(0, -shift)
     length = height - abs(shift)
-    stable = ~moving[i:i+length, 165:965].any(axis=1)
+    stable = stable_rows[i:i+length]
     if stable.sum() < max(160, length * .45):
         return None
     left, right = a[i:i+length][stable], b[j:j+length][stable]
@@ -146,12 +166,16 @@ def offset(older, newer, *, stationary=None):
         for i in coords
         for j in right[key]
     )
+    # The same columns are compared up to 18 times. Pack them once, retaining
+    # the original full frames for the stationary fallback below.
+    left_band = np.ascontiguousarray(first[:, 25:1110:3])
+    right_band = np.ascontiguousarray(second[:, 25:1110:3])
     candidates = []
     for shift, votes_for_shift in votes.most_common(18):
         if abs(shift) > HEIGHT - 235 or votes_for_shift < 12:
             continue
-        a = first[max(0, shift) : HEIGHT + min(0, shift), 25:1110:3]
-        b = second[max(0, -shift) : HEIGHT - max(0, shift), 25:1110:3]
+        a = left_band[max(0, shift) : HEIGHT + min(0, shift)]
+        b = right_band[max(0, -shift) : HEIGHT - max(0, shift)]
         if moving is not None:
             # Keep the avatar and text outside the animation as anchors.
             # Static row signatures alone must support the proposed shift.
@@ -168,9 +192,13 @@ def offset(older, newer, *, stationary=None):
             a, b = a[~overlap], b[~overlap]
         difference = np.count_nonzero(a != b)
         error = difference / a.size
-        ink = np.count_nonzero((a != 237) | (b != 237))
-        ink_error = difference / max(1, ink)
-        if error < 0.009 or (error < 0.11 and ink_error < 0.26 and votes_for_shift >= 30):
+        if error >= 0.11 or (error >= 0.009 and votes_for_shift < 30):
+            continue
+        ink_error = 0.0
+        if difference:
+            ink = np.count_nonzero((a != 237) | (b != 237))
+            ink_error = difference / max(1, ink)
+        if error < 0.009 or ink_error < 0.26:
             candidates.append((ink_error, -votes_for_shift, shift))
     if moving is not None:
         return candidates[0][2] if len(candidates) == 1 else None
@@ -189,13 +217,21 @@ def same_page(a, b):
     return np.mean(pixels(a)[::3, ::4] == pixels(b)[::3, ::4]) > 0.998
 
 
-def slide(phone, stop, amount, duration=640, delay=0.55):
+def _swipe(phone, stop, amount, duration):
     if stop.is_set():
         raise InterruptedError("已停止")
     phone.swipe(amount, duration)
+
+
+def _after_wait(phone, stop, delay):
     if stop.wait(delay):
         raise InterruptedError("已停止")
     return phone.frame()
+
+
+def slide(phone, stop, amount, duration=640, delay=0.55):
+    _swipe(phone, stop, amount, duration)
+    return _after_wait(phone, stop, delay)
 
 
 def latest(phone, start, stop, tell):
@@ -230,12 +266,44 @@ def add_page(image, shift, folder, pages):
         log.write(json.dumps([file.name, shift]) + "\n")
 
 
-def _realign(phone, stop, current, sample, tell):
+def _fast_gesture(picture, screen_size):
+    """Allow for inertia, leaving extra overlap near tall photos and stickers."""
+    from chat_photos import needs_extra_overlap
+
+    if not isinstance(screen_size, tuple):
+        return HISTORY_STEP, HISTORY_DURATION_MS
+    height = picture.info.get("composer_top", CHAT_BOTTOM) - CHAT_TOP
+    careful = needs_extra_overlap(pixels(picture)[:height], screen_size)
+    # On a 500 ms swipe the list can travel another 15–25% after release.
+    return round(height * (0.35 if careful else 0.45)), HISTORY_FAST_DURATION_MS
+
+
+def _advance(phone, stop, current, step, fast, tell):
+    if not fast:
+        picture = slide(phone, stop, step, HISTORY_DURATION_MS, HISTORY_SETTLE_SECONDS)
+        shift = offset(picture, current)
+        regular = shift is not None and step // 2 <= shift <= step * 1.4
+        return picture, shift, step == HISTORY_STEP and regular
+
+    amount, duration = _fast_gesture(current, getattr(phone, "screen_size", None))
+    _swipe(phone, stop, amount, duration)
+    settled_at = time.monotonic() + HISTORY_SETTLE_SECONDS
+    picture = _after_wait(phone, stop, HISTORY_FAST_SECONDS)
+    shift = offset(picture, current)
+    height = picture.info.get("composer_top", CHAT_BOTTOM) - CHAT_TOP
+    if shift is not None and amount // 2 <= shift <= min(amount * 1.4, height * .64):
+        return picture, shift, True
+    # Count the time spent transferring the early screenshot towards settling.
+    # Recheck in place before counting a stall, recording a page or tapping a photo.
+    remaining = max(0, settled_at - time.monotonic())
+    picture, shift = _realign(phone, stop, current, picture, tell, delays=(remaining,))
+    return picture, shift, False
+
+
+def _realign(phone, stop, current, sample, tell, *, delays=(0.48, 0.32)):
     """Retry in place before making a smaller corrective swipe."""
-    for delay in (0.48, 0.32):
-        if stop.wait(delay):
-            raise InterruptedError("已停止")
-        picture = phone.frame()
+    for delay in delays:
+        picture = _after_wait(phone, stop, delay)
         shift = offset(picture, current)
         if shift is not None:
             return picture, shift
@@ -273,12 +341,9 @@ def collect(phone, name, limit, folder, pages, stop, tell, *, day_filter=None, p
 
     still_count = 0
     step = HISTORY_STEP
+    fast = False
     while limit == 0 or len(pages) < limit:
-        picture = slide(
-            phone, stop, step, duration=HISTORY_DURATION_MS,
-            delay=HISTORY_SETTLE_SECONDS,
-        )
-        shift = offset(picture, current)
+        picture, shift, fast = _advance(phone, stop, current, step, fast, tell)
         if shift and abs(shift) < 40 and picture.info.get("rescaled"):
             # Near the limit a spring-back may briefly look like a new page.
             picture = phone.frame()

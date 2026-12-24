@@ -252,18 +252,22 @@ class ChatPhotoTests(unittest.TestCase):
             self.assertIsNone(_new_file(self.phone, {good}, _sample(self.thumb)))
             self.phone._device.assert_not_called()
 
-    def test_gallery_waits_for_window_save_then_back(self):
+    def _viewer_and_menu(self):
         viewer = Image.new("RGB", SIZE, "black")
         viewer.paste(self.thumb.resize((1156, 1156)), (0, 677))
         menu = viewer.copy()
         menu.paste("white", (0, 1460, 1156, 2400))
-        self.phone._screen.side_effect = [viewer, menu, menu]
-        self.phone._focus.side_effect = ["", GALLERY, GALLERY, CHAT]
         self.phone.lines.return_value = [
             ("发送给朋友", 50, 1600, 170, 1640),
             ("保存图片", 50, 1970, 180, 2014),
             ("取消", 530, 2300, 620, 2350),
         ]
+        return viewer, menu
+
+    def test_gallery_waits_for_window_save_then_back(self):
+        viewer, menu = self._viewer_and_menu()
+        self.phone._screen.side_effect = [viewer, menu, menu]
+        self.phone._focus.side_effect = ["", GALLERY, GALLERY, CHAT]
         self.phone._shell.return_value = str(len(self.data))
         self.phone._device.return_value = self.data
         with patch("chat_photos._album",
@@ -273,6 +277,31 @@ class ChatPhotoTests(unittest.TestCase):
         self.phone._input.assert_any_call(GALLERY, "tap", "115", "1992")
         self.phone._input.assert_called_with(GALLERY, "keyevent", "4")
         self.assertEqual(self.phone.frame.call_count, 2)
+
+    def test_slow_viewer_menu_and_album_retry_without_second_save(self):
+        viewer, menu = self._viewer_and_menu()
+        loading = Image.new("RGB", SIZE, "black")
+        self.phone._screen.side_effect = [loading, viewer, viewer, menu, menu]
+        self.phone._focus.side_effect = [GALLERY, GALLERY, CHAT]
+        self.phone._shell.return_value = str(len(self.data))
+        self.phone._device.return_value = self.data
+        new = {"/sdcard/Pictures/WeiXin/mmexport1234567891234.jpg"}
+        with patch("chat_photos._album", side_effect=[set(), set(), new]):
+            result = download(self.phone, self.box, self.thumb)
+        self.assertEqual(result, (self.data, "jpg"))
+        actions = [c.args[:2] for c in self.phone._input.call_args_list]
+        self.assertEqual(actions.count((GALLERY, "swipe")), 1)
+        self.assertEqual(actions.count((GALLERY, "tap")), 1)
+
+    def test_early_menu_that_moves_never_receives_a_save_tap(self):
+        viewer, menu = self._viewer_and_menu()
+        self.phone._screen.side_effect = [viewer, menu, viewer]
+        self.phone._focus.side_effect = [GALLERY, GALLERY, CHAT]
+        with patch("chat_photos._album", return_value=set()):
+            with self.assertRaisesRegex(RuntimeError, "图片菜单发生变化"):
+                download(self.phone, self.box, self.thumb)
+        self.assertNotIn((GALLERY, "tap"), [c.args[:2] for c in self.phone._input.call_args_list])
+        self.phone._device.assert_not_called()
 
     def test_album_entry_written_late_is_retried_without_saving_twice(self):
         self.phone._shell.side_effect = ["0", str(len(self.data))]

@@ -1,7 +1,7 @@
 """One in-window workspace for a batch of real exports and its local drafts."""
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtWidgets import QComboBox, QLineEdit, QVBoxLayout
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLineEdit, QVBoxLayout
 
 from work_orders import evidence_ui
 from work_orders.batch_page import (
@@ -38,9 +38,13 @@ class ResultsPage(BatchPage):
     embedded = True
     busy_changed = Signal(bool)
     retry_group = Signal(str)
+    retry_batch = Signal(tuple)
 
-    def __init__(self, parent, destination, groups, saved, *, history=False, **kwargs):
+    def __init__(self, parent, destination, groups, saved, *, history=False,
+                 batch_retryable=(), **kwargs):
         self.history_mode = history
+        self.batch_retryable = set() if history else set(batch_retryable)
+        self.retry_checked = self.batch_retryable.copy()
         self.positions = {}
         self.areas = {}
         self.jump = False
@@ -57,6 +61,8 @@ class ResultsPage(BatchPage):
         self.item_checks = {}
         self.group_buttons = {}
         self.pending_checks = {}
+        self.retry_checks = {}
+        self.retry_all = self.retry_button = None
         self.identify = self.preview_button = None
         super().render(restore)
         if self.chat_area:
@@ -213,13 +219,61 @@ class ResultsPage(BatchPage):
         )
         b.setToolTip("加入下方识别范围，点击识别后另存新草稿。已有记录保留。")
 
+    def sync_retries(self):
+        self.retry_checked = {name for name, c in self.retry_checks.items() if c.isChecked()}
+        count = len(self.retry_checked)
+        full = count == len(self.retry_checks)
+        self.retry_all.setText("取消全选" if full else "全选待补导")
+        self.retry_button.setText(f"批量补导（{count}）")
+        self.retry_button.setEnabled(bool(count))
+
+    def toggle_retries(self):
+        checked = len(self.retry_checked) < len(self.retry_checks)
+        for c in self.retry_checks.values():
+            with QSignalBlocker(c):
+                c.setChecked(checked)
+        self.sync_retries()
+
+    def retry_panel(self, cards, groups):
+        _, panel = box(cards, margin=(16, 12, 16, 6), style=PANEL)
+        _, bar = h(panel, 10, (0, 0, 0, 10))
+        label(bar, "待补导", 16, INK, True)
+        chip(bar, str(len(groups)), "warn")
+        self.retry_all = btn(bar, "", self.toggle_retries, "link")
+        self.retry_all.setToolTip("只更改待补导群的勾选状态。")
+        label(bar, "只补导勾选的群，已完成的群不会重复导出。", 13, MID, wrap=True, grow=1)
+        self.retry_button = btn(
+            bar, "", lambda: self.retry_batch.emit(tuple(
+                name for name in self.retry_checks if name in self.retry_checked
+            )), "primary",
+        )
+        self.retry_button.setToolTip("按列表顺序自动进群，无法核对时再提示手动打开。")
+        for group in groups:
+            name = group.name
+            rule(panel)
+            row = Row(panel, lambda n=name: self.retry_checks[n].click())
+            line = QHBoxLayout(row)
+            line.setSpacing(10)
+            line.setContentsMargins(0, 10, 0, 10)
+            self.retry_checks[name] = check(
+                line, "补导 " + name, name in self.retry_checked, self.sync_retries
+            )
+            short(line, name, 15, name=True)
+            label(line, group.error or "未完成导出。", 13, MID, wrap=True, grow=2)
+            btn(line, "单独补导", lambda n=name: self.retry_group.emit(n), "soft")
+        self.sync_retries()
+
     def table(self, root, ids):
         _, body = box(root, margin=(16, 0, 13, 14), grow=1)
         area, cards = scroll(body, (0, 0, 3, 0), 11)
         self.areas["overview"] = area
+        failed = [self.groups[i] for i in ids if self.groups[i].name in self.batch_retryable
+                  and not self.groups[i].rows]
+        if len(failed) > 1:
+            self.retry_panel(cards, failed)
         for i in ids:
             g = self.groups[i]
-            if g.rows:
+            if g.rows or g.name in self.retry_checks:
                 continue
             _, line = h(cards, 10, (16, 12, 16, 12), PANEL)
             chip(line, g.state, "warn" if g.error else "mute")
@@ -508,7 +562,10 @@ class ResultsPage(BatchPage):
             self.identify.setToolTip(self.batch_summary() + "。" + tip)
         else:
             tip = "勾选仅在本机确认。预览时查询 CRM，确认提交后才写入。"
-            if not total:
+            if not total and self.retry_checks:
+                summary = f"{len(self.retry_checks)} 个群待补导"
+                tip = "请解锁手机并打开微信，点击「批量补导」后将依次自动进群。"
+            elif not total:
                 summary = "暂无待核对项"
                 tip = "请查看各群处理状态。"
         if total:

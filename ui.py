@@ -548,6 +548,7 @@ class Window(QWidget):
         self.batch_outcomes = {}
         self.pending_groups = {}
         self.review_targets = ()
+        self.review_ids = {}
         self.messages = []
         self.quit_after = False
         self.state = self.load_state()
@@ -939,6 +940,19 @@ class Window(QWidget):
             return
         self.open_multi(current=True)
 
+    def restore_pending(self, names):
+        """Reopen an interrupted batch after an update, without starting an export."""
+        if (not names or self.worker or self.crm_query or self.batch_outcomes
+                or not self.nav_group.isChecked() or not set(names) <= self.entries.keys()):
+            return
+        self.review_targets = tuple(dict.fromkeys(names))
+        self.review_ids = {n: self.online_ids.get(n) for n in self.review_targets}
+        self.batch_outcomes = {
+            n: ("stopped", None, "上次导出未完成，请解锁手机并打开微信。")
+            for n in self.review_targets
+        }
+        self.open_results()
+
     def open_multi(self, *, last=False, current=False):
         from chat_history import exports
         from work_orders.multi_review import last_reviews, load_groups
@@ -983,9 +997,13 @@ class Window(QWidget):
             self.switch_list("exports")
             self.list_hint.setText("没有可处理的历史导出，请先导出群聊。")
             return
-        retryable = set(self.entries).intersection(outcomes) if self.review_targets else set()
-        page = ResultsPage(self.pages, root, groups, saved, history=not current, retryable=retryable)
-        page.retry_group.connect(self.retry_result)
+        retryable = self.retry_targets().intersection(outcomes)
+        page = ResultsPage(
+            self.pages, root, groups, saved, history=not current, retryable=retryable,
+            batch_retryable=self.retry_targets(failed_only=True) if current else (),
+        )
+        page.retry_group.connect(lambda name: self.retry_results((name,)))
+        page.retry_batch.connect(lambda names: self.retry_results(names, failed_only=True))
         page.busy_changed.connect(self.nav.setDisabled)
         self.results_page = page
         self.pages.addWidget(page)
@@ -993,11 +1011,25 @@ class Window(QWidget):
         self.highlight_nav("results" if current else "history")
         self.setWindowTitle("微信群聊导出助手")
 
-    def retry_result(self, name):
-        if self.worker or self.crm_query or name not in self.entries or name not in self.review_targets:
+    def retry_targets(self, *, failed_only=False):
+        # A locked phone produces "error" rather than the manual queue's "deferred".
+        return {
+            name for name in self.review_targets
+            if name in self.entries and name in self.batch_outcomes
+            and self.review_ids.get(name) == self.online_ids.get(name)
+            and (not failed_only or self.batch_outcomes[name][0] in ("error", "deferred", "stopped"))
+        }
+
+    def retry_results(self, names, *, failed_only=False):
+        page = self.results_page
+        if self.worker or self.crm_query or not page or page.phase != 1:
             return
-        if self.drop_results():
-            self.launch_groups((name,), review_targets=self.review_targets)
+        if failed_only and (page.history_mode or not page.grid):
+            return
+        chosen = set(names) & self.retry_targets(failed_only=failed_only)
+        groups = tuple(g.name for g in page.groups if g.name in chosen and not g.rows)
+        if groups and self.drop_results():
+            self.launch_groups(groups, review_targets=self.review_targets)
 
     def open_transcript(self, file):
         if self.worker or self.transcript or self.order_page:
@@ -1545,6 +1577,7 @@ class Window(QWidget):
     def clear_pending(self):
         self.pending_groups.clear()
         self.review_targets = ()
+        self.review_ids.clear()
         self.update_pending()
 
     def mark_pending(self, name):
@@ -1660,6 +1693,7 @@ class Window(QWidget):
             if not job.review_targets:
                 self.clear_pending()
                 self.review_targets = job.groups
+                self.review_ids = {name: self.online_ids.get(name) for name in job.groups}
             self.switch_list("groups")
             for n, e in self.entries.items():
                 if n in job.groups:
@@ -1772,7 +1806,7 @@ class Window(QWidget):
             if self.batch_folder and not self.batch_folder.is_dir():
                 self.batch_folder = None
             if self.pending_groups:
-                self.set_detail(f"还有 {len(self.pending_groups)} 个群待处理，点击「待处理」可单独补导。")
+                self.set_detail(f"还有 {len(self.pending_groups)} 个群待处理，可在「本次结果」选择补导。")
                 return
             if self.duplicate_groups and self.duplicate_groups == len(self.worker.job.groups):
                 self.set_detail("没有新增消息，已跳过重复导出。可在「导出历史」查看原记录。")

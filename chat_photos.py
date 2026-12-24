@@ -11,10 +11,9 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageOps
 
-from phone import SIZE
+from phone import GALLERY, SIZE
 from report import CHAT_BOX, _blocks, _runs, message_spans
 
-GALLERY = "com.tencent.mm.ui.chatting.gallery.ImageGalleryUI"
 STICKER_VIEWER = "com.tencent.mm.plugin.lite.ui.WxaLiteAppLiteUI"
 ALBUMS = ("/sdcard/Pictures/WeiXin", "/sdcard/DCIM/WeiXin", "/sdcard/tencent/MicroMsg/WeiXin",
           "/sdcard/Pictures/WeChat", "/sdcard/Download/WeiXin")
@@ -48,6 +47,29 @@ def _square_sticker(pixels, screen_size):
         if background.sum() >= 10:
             rounded += 1
     return rounded < 2
+
+
+def needs_extra_overlap(chat, screen_size):
+    """Leave room to reveal cut-off photos and to align around animated stickers."""
+    height = len(chat)
+    area = chat[:height * 2 // 3, 158:996]
+    ink = np.abs(area.astype(np.int16) - 237).max(axis=2) > 8
+    for top, bottom in _runs(ink.sum(axis=1) > 130, 4):
+        if top <= 10 and bottom >= height // 3:
+            return True
+        if bottom - top < 140 or top >= height // 2:
+            continue
+        columns = np.flatnonzero(ink[top:bottom].mean(axis=0) > .75)
+        if len(columns) and isinstance(screen_size, tuple):
+            # A sticker can shrink or lose its corners between animation
+            # frames. Be conservative about scrolling, not about discarding
+            # photos: only photo_box uses the stricter sticker test.
+            width = int(columns[-1] - columns[0]) + 1
+            w = width * screen_size[0] / SIZE[0]
+            h = (bottom - top) * screen_size[1] / SIZE[1]
+            if width <= SIZE[0] / 3 and abs(w - h) <= .18 * max(w, h):
+                return True
+    return False
 
 
 def photo_box(block, side, screen_size=None):
@@ -107,7 +129,7 @@ def _skip(notify, reason):
 
 def _new_file(phone, before, sample, notify=None):
     reason = "微信相册未发现新增照片，请检查相册权限和保存路径"
-    for delay in (.65, .8, 1.2, 1.5, 2.0):
+    for delay in (.12, .53, .8, 1.2, 1.5, 2.0):
         phone._wait(delay)
         paths = _album(phone) - before
         if not paths:
@@ -192,20 +214,7 @@ def _windows_save_point(menu, viewer, reader):
     return _save_point(items)
 
 
-def _from_viewer(phone, box, sample, notify=None):
-    # Check the centered picture before opening any menu. The reference frame
-    # has been rescaled independently along each axis, including letterboxing.
-    viewer = phone._screen(GALLERY)
-    x, y, r, b = box
-    scale = min(SIZE[0] / (r - x), SIZE[1] / (b - y))
-    w, h = round((r - x) * scale), round((b - y) * scale)
-    cx, cy = SIZE[0] // 2, SIZE[1] // 2
-    if not _matches(sample, viewer.crop((cx - w//2, cy - h//2, cx + w//2, cy + h//2))):
-        return _skip(notify, "预览大图与聊天缩略图未能核对")
-    before = _album(phone)
-    phone._input(GALLERY, "swipe", str(cx), str(cy), str(cx), str(cy), "750")
-    phone._wait(.75)
-    menu = phone._screen(GALLERY)
+def _menu_label(phone, menu, viewer):
     try:
         lines = list(phone.lines(menu))
     except RuntimeError:
@@ -222,8 +231,33 @@ def _from_viewer(phone, box, sample, notify=None):
         if label and native and (max(label[0], native[0]) >= min(label[2], native[2])
                                  or max(label[1], native[1]) >= min(label[3], native[3])):
             label = None
-    # Avoid tapping text embedded in a photo when no menu appeared.
-    if not label or menu.crop(label).tobytes() == viewer.crop(label).tobytes():
+    if label and menu.crop(label).tobytes() != viewer.crop(label).tobytes():
+        return label
+    return None
+
+
+def _from_viewer(phone, box, sample, notify=None):
+    # The activity may be ready before WeChat finishes drawing the picture.
+    x, y, r, b = box
+    scale = min(SIZE[0] / (r - x), SIZE[1] / (b - y))
+    w, h = round((r - x) * scale), round((b - y) * scale)
+    cx, cy = SIZE[0] // 2, SIZE[1] // 2
+    area = (cx - w//2, cy - h//2, cx + w//2, cy + h//2)
+    viewer = phone._screen(GALLERY)
+    if not _matches(sample, viewer.crop(area)):
+        phone._wait(.55)
+        viewer = phone._screen(GALLERY)
+        if not _matches(sample, viewer.crop(area)):
+            return _skip(notify, "预览大图与聊天缩略图未能核对")
+    before = _album(phone)
+    phone._input(GALLERY, "swipe", str(cx), str(cy), str(cx), str(cy), "750")
+    for delay in (.18, .57):
+        phone._wait(delay)
+        menu = phone._screen(GALLERY)
+        label = _menu_label(phone, menu, viewer)
+        if label:
+            break
+    else:
         phone._input(GALLERY, "keyevent", "4")
         phone._wait(.45)
         return _skip(notify, "未能识别唯一的「保存图片」菜单")
@@ -238,10 +272,10 @@ def _from_viewer(phone, box, sample, notify=None):
 
 def _wait_for(phone, activity):
     # Some phones briefly report an empty focus while switching activities.
-    for delay in (.65, .35, .45, .6, .8):
+    for delay in (.12, .20, .33, .35, .45, .6, .8):
         phone._wait(delay)
         if phone._focus() == activity:
-            phone._wait(.35)
+            phone._wait(.10)
             return True
     return False
 

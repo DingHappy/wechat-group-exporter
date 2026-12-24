@@ -1,5 +1,6 @@
 """Desktop launcher for the group export assistant."""
 
+import os
 import sys
 from pathlib import Path
 
@@ -351,6 +352,8 @@ def main():
             settings.write_bytes(initial.read_bytes())
     resume = "--batch-review" in sys.argv
     batch_start = resume or "--batch-select" in sys.argv
+    # Only the updater supplies these names. Do not persist them or pass them on to ADB.
+    pending = os.environ.pop("WECHAT_EXPORT_PENDING_GROUPS", "").splitlines()
     window = Window(settings, defer_online=batch_start)
     area = window.screen().availableGeometry()
     window.resize(min(window.width(), area.width() - 20), min(window.height(), area.height() - 50))
@@ -366,6 +369,14 @@ def main():
                 if window.online:
                     window.load_online()
         QTimer.singleShot(0, resume_local)
+    elif "--resume-pending" in sys.argv and pending:
+        def restore():
+            QTimer.singleShot(0, window, lambda: window.restore_pending(pending))
+
+        if window.crm_query:
+            window.crm_query.finished.connect(restore)
+        else:
+            restore()
     elif "--results" in sys.argv:
         QTimer.singleShot(0, window.open_results)
     elif "--order-preview" in sys.argv:
