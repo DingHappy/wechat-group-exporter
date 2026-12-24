@@ -200,9 +200,9 @@ def main():
             preview.display_day(Day("示例群", "2025-01-01", 1, 2, "示例", (), (at,)))
             assert preview.commit.isEnabled() and len(preview.cards) == 2
             measurement = preview.cards[1].entry
-            assert measurement.vital == health_sync.Reading(at, 110, 70, None)
+            assert measurement.vital == health_sync.Reading(at, 110, 70, None, 75)
             assert "心率 75" in measurement.note
-            assert "heart_rate_bpm" not in measurement.vital.payload(1, 2)
+            assert measurement.vital.payload(1, 2)["heart_rate_bpm"] == 75
             assert "新增血压表记录 1 条" in preview.status.text()
             preview.reject()
             dialog.reject()
@@ -322,6 +322,17 @@ def main():
             assert groups[i].items[0].vals == ("112", "78", "72")
             assert page.items("已确认") == []
             page.reject()
+            host.set_path(path)
+            host.show()
+            host.open_multi()
+            results = host.results_page
+            assert results and results.window() is host and results.grid
+            i = next(i for i, g in enumerate(results.groups) if g.name == "另一个群")
+            results.open_item(i, 0)
+            results.item_checks[i, 0].click()
+            results.overview_tab.click()
+            assert results.item_checks[i, 0].isChecked() and results.preview_button.isEnabled()
+            host.close()
         return 0
     settings_dir = Path(QStandardPaths.writableLocation(QStandardPaths.AppLocalDataLocation))
     settings_dir.mkdir(parents=True, exist_ok=True)
@@ -355,6 +366,8 @@ def main():
                 if window.online:
                     window.load_online()
         QTimer.singleShot(0, resume_local)
+    elif "--results" in sys.argv:
+        QTimer.singleShot(0, window.open_results)
     elif "--order-preview" in sys.argv:
         QTimer.singleShot(0, window.preview_orders)
     return app.exec()

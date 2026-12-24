@@ -251,17 +251,25 @@ def collect(phone, name, limit, folder, pages, stop, tell, *, day_filter=None, p
     def record(image, shift):
         add_page(image, shift, folder, pages)
         tell(f"已采集 {len(pages)} 屏")
-        ended = day_filter and day_filter.observe(image, shift)
+        ended = day_filter and day_filter.observe(
+            image, shift, pages=pages, screen_size=getattr(phone, "screen_size", None)
+        )
         if photos is not None:
-            visible = day_filter.crop(image, day_filter.distance) if day_filter else image
+            # A later swipe can reveal the time for a photo that is already
+            # offscreen. Stage it now, and filter by the final day boundary.
+            visible = day_filter.crop(image, day_filter.distance) if ended else image
             photos.visit(visible, shift)
-        return ended
+        if ended:
+            if day_filter.overlap:
+                tell("已核对上次导出末尾，停止向前翻页")
+                return "已与上次导出衔接。"
+            return "已翻到更早日期。"
 
     tell("正在核对群名")
     start = phone.open_group(name)
     current = latest(phone, start, stop, tell)
-    if record(current, 0):
-        return "已翻到更早日期。"
+    if reason := record(current, 0):
+        return reason
 
     still_count = 0
     step = HISTORY_STEP
@@ -302,7 +310,7 @@ def collect(phone, name, limit, folder, pages, stop, tell, *, day_filter=None, p
             continue
         still_count = 0
         current = picture
-        if record(picture, shift):
-            return "已翻到更早日期。"
+        if reason := record(picture, shift):
+            return reason
         step = min(HISTORY_STEP, step + 35)
     return f"已按设定采集最近 {len(pages)} 屏。"

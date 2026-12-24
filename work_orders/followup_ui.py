@@ -288,7 +288,7 @@ class FollowupDialog(QDialog):
         vitals = batch.pending(choices)
         tips = []
         if any(s.entry.kind == "测量" for s in choices):
-            tips.append("血压表只存血压、体温和时间。心率仅写入跟进备注。")
+            tips.append("血压、体温和心率同步保存到血压表，照片随跟进保存。")
         if images:
             tips.append("所选照片随跟进上传，持有直链的人无需登录即可查看。")
         self.notice.setText(" ".join(tips))

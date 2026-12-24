@@ -199,6 +199,119 @@ class DayExportTests(unittest.TestCase):
         self.approve.assert_called_once()
         self.assertEqual(len(list(self.root.rglob("*.xlsx"))), 1)
 
+    def update_day(self, current, *, photos=False, cloud=False):
+        self.latest.return_value = current
+        # Model centered notices as well as the smaller time labels.
+        self.reader.scan.side_effect = lambda pixels, gray=False: (
+            read_label(pixels, gray) if len(pixels) <= 58 else ("系统通知", .99)
+        )
+        self.events.clear()
+        job = Job(("测试群",), self.root, today_only=True, merge_history=True,
+                  download_photos=photos, deepseek=cloud)
+        run_job(job, self.phone, self.stop, lambda *e: self.events.append(e),
+                approve_group=self.approve)
+        self.assertFalse([e for e in self.events if e[0] in ("error", "partial")], self.events)
+        return [e[0] for e in self.events]
+
+    def test_existing_day_stops_at_verified_tail_before_ocr_or_upload(self):
+        from chat_history import exports
+        from work_orders.intake import read_transcript
+
+        first = frame()
+        mark(first, 60, older=True)
+        mark(first, 200)
+        first.paste("blue", (180, 620, 700, 770))
+        self.assertIn("saved", self.update_day(first))
+        old = exports(self.root)[0][0][1]
+        before = old.read_bytes()
+        current = first.copy()
+        current.paste("#ededed", (0, CHAT_TOP, CHAT_WIDTH, CHAT_TOP + 120))
+        with patch("report._read", side_effect=AssertionError):
+            self.assertIn("duplicate", self.update_day(current, cloud=True))
+        self.approve.assert_not_called()
+        self.upload.assert_not_called()
+        self.assertEqual(len(exports(self.root)[0]), 1)
+        # Another identical reply under the same time is a new occurrence.
+        current.paste("blue", (180, 870, 700, 1020))
+        self.assertIn("saved", self.update_day(current))
+        recent = exports(self.root)[0][0][1]
+        self.assertEqual(len(read_transcript(recent)[1]), 2)
+        self.assertEqual(old.read_bytes(), before)
+        self.assertIn("duplicate", self.update_day(current))
+        self.slide.assert_not_called()
+
+    def test_verified_tail_spans_two_screens_and_only_new_content_is_previewed(self):
+        from chat_history import exports
+
+        old = frame()
+        mark(old, 50, older=True)
+        mark(old, 180)
+        old.paste("green", (180, CHAT_TOP + 300, 600, CHAT_TOP + 620))
+        old.paste("blue", (180, CHAT_TOP + 800, 600, CHAT_TOP + 1150))
+        self.assertIn("saved", self.update_day(old))
+        older = old.copy()
+        older.paste("#ededed", (0, CHAT_TOP, CHAT_WIDTH, CHAT_TOP + 110))
+        current = frame()
+        current.paste(older.crop((0, CHAT_TOP + 450, CHAT_WIDTH, CHAT_TOP + HEIGHT)), (0, CHAT_TOP))
+        current.paste("orange", (180, CHAT_TOP + 1600, 600, CHAT_TOP + 1780))
+        self.slide.side_effect = [older]
+        colors = set()
+
+        def inspect(preview):
+            for pic in preview.images:
+                with Image.open(io.BytesIO(pic.read())) as im:
+                    colors.update(c for _, c in im.getcolors())
+            return ""
+
+        self.approve.side_effect = inspect
+        with patch("capture.offset", return_value=450):
+            self.assertIn("saved", self.update_day(current, cloud=True))
+        self.slide.assert_called_once()
+        self.approve.assert_called_once()
+        self.assertIn((255, 165, 0), colors)
+        self.assertFalse({(0, 128, 0), (0, 0, 255)} & colors)
+        self.assertEqual(exports(self.root)[0][0][3], 3)
+        self.upload.assert_not_called()
+
+    def test_same_clock_but_changed_bubble_continues_scanning(self):
+        first = frame()
+        mark(first, 60, older=True)
+        mark(first, 200)
+        first.paste("blue", (180, 620, 700, 770))
+        self.assertIn("saved", self.update_day(first))
+        current = first.copy()
+        current.paste("#ededed", (0, CHAT_TOP, CHAT_WIDTH, CHAT_TOP + 120))
+        current.paste("red", (180, 620, 700, 770))
+        older = frame()
+        mark(older, 70, older=True)
+        self.slide.side_effect = [older]
+        with patch("capture.offset", return_value=550):
+            self.assertIn("duplicate", self.update_day(current))
+        self.slide.assert_called_once()
+
+    def test_existing_day_with_missing_original_retries_and_then_skips(self):
+        from chat_history import exports
+        from test_chat_photos import photo_bytes, scene
+        from work_orders.intake import read_transcript
+
+        original, box = scene(start=720)
+        mark(original, 80, older=True)
+        mark(original, 220)
+        self.assertIn("saved", self.update_day(original))
+        current = original.copy()
+        current.paste("#ededed", (0, CHAT_TOP, CHAT_WIDTH, CHAT_TOP + 140))
+        # Slight resampling changes the digest but not the photo or message.
+        x, y = box[:2]
+        current.putpixel((x + 4, y + 4), tuple(c + 1 for c in current.getpixel((x + 4, y + 4))))
+        with patch("chat_photos.download", return_value=(photo_bytes(current.crop(box)), "jpg")) as fetch:
+            self.assertIn("saved", self.update_day(current, photos=True))
+            self.assertIn("duplicate", self.update_day(current, photos=True))
+            fetch.assert_called_once()
+        self.slide.assert_not_called()
+        recent = exports(self.root)[0][0][1]
+        row, = read_transcript(recent)[1]
+        self.assertTrue(row.get("photo"))
+
     def test_midnight_during_capture_fails_closed(self):
         self.phone.local_date.side_effect = [DAY, date(2026, 1, 2)]
         self.assertIn("error", self.export())

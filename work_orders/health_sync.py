@@ -1,4 +1,4 @@
-"""Plan append-only health inserts from confirmed measurements. No pulse column."""
+"""Plan append-only health inserts from confirmed measurements."""
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
@@ -27,10 +27,11 @@ class Reading:
     high: int | None
     low: int | None
     temp: float | None
+    heart_rate_bpm: int | None = None
 
     def payload(self, lead, actor):
         return dict(lead_id=lead, measured_at=self.at, systolic_mmhg=self.high,
-                    diastolic_mmhg=self.low, temperature_c=self.temp,
+                    diastolic_mmhg=self.low, temperature_c=self.temp, heart_rate_bpm=self.heart_rate_bpm,
                     created_by_site_user_id=actor, updated_by_site_user_id=actor)
 
 
@@ -43,14 +44,15 @@ class Stored:
 
 
 def reading(review, item, day):
-    if item["systolic_mmhg"] is None and item["temperature_c"] is None:
+    rate = item.get("heart_rate_bpm")
+    if item["systolic_mmhg"] is None and item["temperature_c"] is None and rate is None:
         return None
     if item.get("measured_at"):
         at = instant(item["measured_at"])
     else:
         msg = review.data["messages"][item["source_id"] - 1]
         at = source_time(day, msg["time"])
-    return Reading(at, item["systolic_mmhg"], item["diastolic_mmhg"], item["temperature_c"])
+    return Reading(at, item["systolic_mmhg"], item["diastolic_mmhg"], item["temperature_c"], rate)
 
 
 def fetch(graphql, lead, times):
@@ -58,7 +60,7 @@ def fetch(graphql, lead, times):
     query = """query ConfirmedMeasurements($lead:bigint!, $times:[timestamptz!]!, $after:bigint!){
       rows:auth_crm_lead_vital_signs(where:{lead_id:{_eq:$lead},measured_at:{_in:$times},
           id:{_gt:$after}},order_by:{id:asc},limit:100){
-        id lead_id measured_at systolic_mmhg diastolic_mmhg temperature_c
+        id lead_id measured_at systolic_mmhg diastolic_mmhg temperature_c heart_rate_bpm
         created_by_site_user_id updated_by_site_user_id
       }
     }"""
@@ -78,7 +80,7 @@ def fetch(graphql, lead, times):
                 after = int(item["id"])
                 temp = item["temperature_c"]
                 value = Reading(at, item["systolic_mmhg"], item["diastolic_mmhg"],
-                                None if temp is None else float(temp))
+                                None if temp is None else float(temp), item["heart_rate_bpm"])
                 rows.append(Stored(after, value, item["created_by_site_user_id"],
                                    item["updated_by_site_user_id"]))
     except (TypeError, KeyError, ValueError, AttributeError, OverflowError):
@@ -91,11 +93,14 @@ def existing(rows, value):
     for row in rows:
         r = row.reading
         if (r.at == value.at and (value.high is None or (r.high, r.low) == (value.high, value.low))
-                and (value.temp is None or r.temp == value.temp)):
+                and (value.temp is None or r.temp == value.temp)
+                and (value.heart_rate_bpm is None or r.heart_rate_bpm == value.heart_rate_bpm)):
             return row.id
     if any(r.reading.at == value.at and (
             (value.high is not None and r.reading.high is not None)
-            or (value.temp is not None and r.reading.temp is not None)) for r in rows):
+            or (value.temp is not None and r.reading.temp is not None)
+            or (value.heart_rate_bpm is not None and r.reading.heart_rate_bpm is not None))
+           for r in rows):
         raise CrmError("同一时刻已有不同或不完整的读数，请核对实测时间和数值。")
     return None
 

@@ -252,14 +252,19 @@ class Recognition(QThread):
 
 
 class BatchPage(QDialog):
+    embedded = False
+
     def __init__(self, parent, destination, groups, saved, *, checked=(), retryable=()):
         super().__init__(parent)
         self.setObjectName("window")
         self.setStyleSheet(THEME + STYLE)
         self.setWindowTitle("批量处理 · 微信群聊导出助手")
-        self.setMinimumSize(1010, 640)
-        area = self.screen().availableGeometry()
-        self.resize(min(1250, area.width() - 20), min(806, area.height() - 50))
+        if self.embedded:
+            self.setWindowFlags(Qt.Widget)
+        else:
+            self.setMinimumSize(1010, 640)
+            area = self.screen().availableGeometry()
+            self.resize(min(1250, area.width() - 20), min(806, area.height() - 50))
         self.info = QLabel(self)
         self.info.hide()
         self.root = QVBoxLayout(self)
@@ -290,7 +295,7 @@ class BatchPage(QDialog):
             if g.rows and not g.review and not g.partial and (not checked or g.name in checked)
         }
         self.focused = min(self.exports, default=0)
-        self.phase = int(
+        self.phase = 1 if self.embedded else int(
             any(g.review for g in groups)
             and not self.exports
             and all(g.review for g in groups if g.rows)
@@ -592,13 +597,14 @@ class BatchPage(QDialog):
         body.addStretch()
 
     def main(self, r, ids):
-        _, a = h(r, 0, (18, 16, 18, 16), grow=1)
+        _, a = h(r, 0, (16, 0, 16, 14) if self.embedded else (18, 16, 18, 16), grow=1)
         splitter = QSplitter(Qt.Horizontal)
         splitter.setHandleWidth(14)
         splitter.setChildrenCollapsible(False)
         a.addWidget(splitter)
         parts = []
-        for width in (266, 318, 352):
+        widths = (210, 245, 324) if self.embedded else (266, 318, 352)
+        for width in widths:
             w, b = box(style=PANEL)
             w.setMinimumWidth(width)
             splitter.addWidget(w)
@@ -748,10 +754,11 @@ class BatchPage(QDialog):
         label(l, f"聊天原文   ·   {len(g.chats)} 条消息", 13, MID)
         l.addStretch()
         label(l, g.day or "日期待核实", 13, MID)
-        if not self.phase and g.files:
+        if (not self.phase or self.embedded) and g.files and (not self.embedded or self.history_mode):
             self.file_choice(b, g)
         rule(b)
         area, chat = scroll(b, (16, 14, 16, 12), 12)
+        self.chat_area = area
         if not g.chats:
             chat.addStretch()
             label(chat, "没有本次导出的聊天记录", 14, MID).setAlignment(Qt.AlignCenter)
@@ -775,7 +782,13 @@ class BatchPage(QDialog):
             meta.addStretch()
             if ref is not None and g.state == "已识别":
                 a = g.items[ref]
-                if a.vals and n != a.src[0]:
+                if self.embedded:
+                    tag = "测量文字" if a.vals and n != a.src[0] else (
+                        a.kind if n == a.src[0] or n + 1 in a.photos else "跟进")
+                    link = btn(meta, tag, lambda j=ref, row=n: self.locate(j, row), "link")
+                    link.setAccessibleName(f"消息 {n+1:02} 查看{a.title}")
+                    link.setToolTip("在右侧定位识别结果")
+                elif a.vals and n != a.src[0]:
                     chip(meta, "测量文字", "blue")
                 elif n == a.src[0] or (a.kind == "工单" and n in a.src[1:2]):
                     chip(meta, a.kind if n == a.src[0] else "跟进", "blue" if a.vals else "good")
@@ -803,6 +816,8 @@ class BatchPage(QDialog):
                         ORANGE,
                         wrap=True,
                     )
+            elif self.embedded and not g.review and mid in g.originals:
+                self.original_picture(v, mid)
             elif special and mid in g.shots and mid not in g.originals:
                 label(v, "仅有截图，未识别图片内容", 12, MID)
             if mid in g.shots:
@@ -832,14 +847,20 @@ class BatchPage(QDialog):
         if g.state == "已识别":
             chip(top, str(len(g.items)))
         top.addStretch()
-        label(top, g.engine or state, 12, MID)
-        btn(top, "客户总览", lambda: self.switch_view(True), "link", "back")
+        if self.embedded:
+            self.group_toggle(top, i)
+        else:
+            label(top, g.engine or state, 12, MID)
+            btn(top, "客户总览", lambda: self.switch_view(True), "link", "back")
         rule(b)
         view, out = scroll(b, (13, 13, 13, 12), 12)
+        self.result_area = view
         if g.review:
             _, line = h(out)
             label(line, f"{len(g.chats)} 条消息   ·   {g.photos} 张原图", 12, MID)
             line.addStretch()
+            if self.embedded:
+                self.reprocess_button(line, i)
             btn(line, "补录测量", self.measure, "link")
             if g.screenshot_only:
                 label(out, self.missing_photo_tip(g.screenshot_only), 13, ORANGE, wrap=True)
@@ -871,7 +892,8 @@ class BatchPage(QDialog):
                     for mid in list(g.shots)[-3:]:
                         if g.rows[mid - 1]["text"].startswith(("[图文或其他", "[图片")):
                             btn(line, f"截图 {mid:02d}", lambda m=mid: self.view_shot(m), "link")
-                btn(line, "切换导出", lambda: self.goto(0), "link")
+                if not self.embedded:
+                    btn(line, "切换导出", lambda: self.goto(0), "link")
             elif g.name in self.retryable and state == "待补导":
                 btn(line, "单独补导", lambda: self.retry(g), "soft")
             line.addStretch()
@@ -891,7 +913,9 @@ class BatchPage(QDialog):
                 + ";border-radius:11px;",
             )
             _, l = h(v, 7)
-            if k in self.available(i):
+            if self.embedded:
+                self.item_check(l, k)
+            elif k in self.available(i):
                 check(l, "选择" + a.title, k in self.selected, lambda k=k: self.select([k]))
             short(l, a.title, 16)
             chip(
@@ -949,12 +973,13 @@ class BatchPage(QDialog):
             l.addStretch()
             if a.state in ("待确认", "已确认"):
                 btn(l, "编辑", lambda k=k: self.edit(k), "link")
-                btn(
-                    l,
-                    "确认" if a.state == "待确认" else "撤销确认",
-                    lambda k=k: self.confirm([k]),
-                    "soft",
-                )
+                if not self.embedded:
+                    btn(
+                        l,
+                        "确认" if a.state == "待确认" else "撤销确认",
+                        lambda k=k: self.confirm([k]),
+                        "soft",
+                    )
             if highlight:
                 QTimer.singleShot(0, view, lambda f=f: view.ensureWidgetVisible(f, 0, 12))
         out.addStretch()
@@ -1167,7 +1192,8 @@ class BatchPage(QDialog):
         if self.worker or not self.exports:
             return
         chosen = {i: self.groups[i] for i in sorted(self.exports)}
-        self.scope = set(chosen) | {i for i, g in enumerate(self.groups) if not g.rows}
+        if not self.embedded:
+            self.scope = set(chosen) | {i for i, g in enumerate(self.groups) if not g.rows}
         self.worker = Recognition(chosen, self.destination, self.cloud)
         self.worker.finished.connect(self.recognized)
         self.surface.setEnabled(False)
@@ -1235,7 +1261,7 @@ class BatchPage(QDialog):
         l.addStretch()
         label(
             l,
-            "仅提交勾选项。心率保存在跟进，血压和体温另存到血压表。"
+            "仅提交勾选项。血压、体温和心率同步保存到血压表。"
             if self.phase == 2
             else "请核对回执，未确认成功的记录请重新查重。",
             13,

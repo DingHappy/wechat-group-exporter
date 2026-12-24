@@ -78,6 +78,7 @@ def test_window():
         w.recognition.setCurrentIndex(1)
 
         def launch(approve):
+            w.nav_group.click()
             def answer():
                 dialog = app.activeModalWidget()
                 if not isinstance(dialog, QDialog):
@@ -107,6 +108,8 @@ def test_window():
         launch(False)
         assert not network.called and not list(root.glob("群聊导出*"))
         launch(True)
+        assert w.results_page.isVisible() and len(w.results_page.groups) == 1
+        w.nav_history.click()
         assert w.exports_list.isVisible() and len(w.exports_list.items) == 1
         w.exports_list.items[0].click()
         assert w.transcript.isVisible() and len(w.transcript.messages) == 2
@@ -141,6 +144,9 @@ def test_window():
         assert read_key.call_count == 1 and conn.request.call_count == 2
         assert conn.request.call_args.kwargs["headers"]["Authorization"] == "Bearer test-saved"
         assert w.recognition.currentData() is True
+        w.nav_group.click()
+        # The simulated collector only supplies screenshot pages, no phone gallery.
+        w.download_photos.setChecked(False)
         w.editor.setPlainText("第一模拟群\n第二模拟群")
         w.limit.setValue(3)
         confirmations = []
@@ -174,6 +180,8 @@ def test_window():
                 app.processEvents()
                 time.sleep(0.01)
             assert not w.worker and w.success == 2 and w.recognition.isEnabled(), w.messages
+        assert w.nav_results.isChecked() and len(w.results_page.groups) == 2
+        w.nav_history.click()
         assert w.exports_tab.isChecked() and len(w.exports_list.items) == 4
         assert "第二模拟群" in w.exports_list.items[0].accessibleName()
         assert "第一模拟群" in w.exports_list.items[1].accessibleName()

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from capture import AlignmentError, add_page, collect
+from capture import add_page, collect
 from phone import GroupNeedsReview
 
 
@@ -237,14 +237,18 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
             # Unfiltered day-boundary frames stay in private temporary storage.
             temp = Path(tempfile.mkdtemp(dir=None if job.today_only else folder, prefix=".pages-"))
             try:
-                window = DayFilter(reader) if job.today_only else None
+                history = None
+                if job.today_only and group in previous:
+                    from history_merge import history_tail
+
+                    history = history_tail(previous[group], group, scope, job.download_photos)
+                window = DayFilter(reader, history) if job.today_only else None
                 capture_options = {}
                 if job.download_photos:
                     capture_options["photos"] = PhotoCollector(phone, temp, tell)
                 if window:
-                    tell("正在向前查找当日首条时间标记")
+                    tell("正在核对上次导出末尾" if history else "正在向前查找当日首条时间标记")
                     capture_options["day_filter"] = window
-                reanchor = None
                 try:
                     reason = collect(phone, group, 0 if window else job.limit, temp, pages,
                                      stop, tell, **capture_options)
@@ -254,14 +258,13 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
                     part = True
                     problem = explain(exc)
                     reason = f"{problem.rstrip('。')}。已导出此前对齐的 {len(pages)} 屏。"
-                    if window and job.download_photos and isinstance(exc, AlignmentError):
-                        # Keep the last verified position before day masking.
-                        from PIL import Image
-                        with Image.open(pages[-1][0]) as last:
-                            reanchor = last.copy()
                 if window:
                     if not stop.is_set() and phone.local_date() != day:
                         raise RuntimeError("手机日期已改变，请重新导出当日记录。")
+                    if window.overlap and window.overlap.unchanged and not part and not stop.is_set():
+                        shutil.rmtree(temp, ignore_errors=True)
+                        emit("duplicate", group, f"无新增 · 已保留原记录 {len(history.rows)} 条")
+                        continue
                     pages = window.restrict(pages)
                     if not pages:
                         shutil.rmtree(temp, ignore_errors=True)
@@ -270,15 +273,9 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
                         else:
                             emit("empty", group, "未识别到当日消息，已跳过")
                         continue
-                    if job.download_photos and not stop.is_set() and (not part or reanchor is not None):
-                        try:
-                            capture_options["photos"].revisit(pages, window, reanchor=reanchor)
-                        except (RuntimeError, OSError) as exc:
-                            part = True
-                            problem = explain(exc)
-                            reason += f"补存图片中断，已保留消息截图。{problem}"
-                        if not stop.is_set() and phone.local_date() != day:
-                            raise RuntimeError("手机日期已改变，请重新导出当日记录。")
+                    if job.download_photos:
+                        cutoff = window.overlap.skip[1] if window.overlap and window.overlap.skip else window.first
+                        capture_options["photos"].restrict(cutoff)
                     reason = f"仅当日（{day}），从首个可辨认的当日时间标记开始。{reason}"
                 tell(f"正在整理 {len(pages)} 屏")
                 if scope and not window:
@@ -312,6 +309,7 @@ def run_job(job, phone, stop, emit, writer=None, *, approve_image=None, approve_
                     report = save_with_history(
                         result_folder, previous[group], group, scope,
                         lambda path: writer(path, group, pages, reason, tell, **options), tell,
+                        overlap=window.overlap if window else None,
                     )
                 else:
                     result_folder.mkdir(mode=0o700)

@@ -69,6 +69,7 @@ class MenuPhotoBackfillTest(TestCase):
         review = self.review("blue")
         review.edit(1, {"title": "重新识别的标题"})
         review.confirm(1)
+        self.day = replace(self.day, vital_times=(batch.health.source_time(self.day.date, "09:15"),))
         review.save_vital(None, 1, reading(heart_rate=78))
         review.confirm_vital(0)
         dialog = self.dialog(review, self.day)

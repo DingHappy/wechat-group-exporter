@@ -190,8 +190,7 @@ def _measurement_entry(review, day, item, number):
     except (ValueError, OverflowError):
         return blocked("无法确定时间，请补填实测时间并重新确认")
     if not value:
-        return Entry("测量", number, text, sources, previous, not previous,
-                     hint="仅有心率，保存到跟进备注。")
+        return blocked("没有可提交的测量值，请返回核对")
     if value.at not in day.vital_times:
         return blocked("尚未查询该时刻的血压表，请刷新")
     try:

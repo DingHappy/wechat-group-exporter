@@ -261,7 +261,7 @@ class OrderDialog(QWidget):
         line.addWidget(label("客户", "counter"))
         self.customer = label("", "groupTitle", True)
         line.addWidget(self.customer, 1)
-        line.addWidget(label("只提交已确认项  ·  血压和体温同步到血压表", "small"))
+        line.addWidget(label("只提交已确认项  ·  血压、体温和心率同步到血压表", "small"))
         self.customer.setMaximumHeight(56)
         self.summary = label("", "lead", True)
         self.summary.setMaximumHeight(56)
@@ -703,7 +703,7 @@ class OrderDialog(QWidget):
             match.setToolTip("仅将本批完整群名发至 CRM，补全待核实记录中的空白潜客 ID。")
             top.addWidget(match)
         top.addWidget(button("补录测量", lambda: measurement_form(self), "revert"))
-        box.addWidget(label("请对照原话和仪表核实。提交血压或体温时，实测时间留空会使用微信消息时间。心率仅存跟进。", "tip", True))
+        box.addWidget(label("请对照原话和仪表核实。提交测量时，实测时间留空会使用微信消息时间。", "tip", True))
         for i, item in enumerate(items):
             box.addWidget(vital_card(self, i, item))
         if not items:
@@ -940,6 +940,9 @@ class HistoryList(ScrollList):
                 status = f"{pending} {unit}待核实" if pending else ("全部已确认" if total or vitals else "无工单")
             target = path if chats else path.parent
             tile = button("", lambda p=target: self.requested.emit(str(p)), "historyRow")
+            tile.setProperty("group_name", name)
+            tile.setProperty("source_path", str(path))
+            tile.setProperty("needs_review", bool(pending))
             tile.setAccessibleName(f"{name}  {summary}  {status}，{action}")
             tile.setToolTip(f"{name}\n{summary}  {status}" + (f"\n{path.parent}" if chats else ""))
             tile.setFixedHeight(73)

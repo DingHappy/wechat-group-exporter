@@ -11,7 +11,6 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageOps
 
-from capture import HISTORY_DURATION_MS, HISTORY_SETTLE_SECONDS, HISTORY_STEP, _realign, offset, slide
 from phone import SIZE
 from report import CHAT_BOX, _blocks, _runs, message_spans
 
@@ -53,7 +52,13 @@ def _square_sticker(pixels, screen_size):
 
 def photo_box(block, side, screen_size=None):
     """Only accept an avatar-aligned, complete, textured rectangle. Ignore cards and bubbles."""
-    if side not in ("left", "right") or not 150 <= len(block) <= 790:
+    # The frame is resized to SIZE independently on each axis. On shorter
+    # handsets a portrait thumbnail is taller at the same normalized width.
+    max_height = 690
+    if isinstance(screen_size, tuple):
+        width, height = screen_size
+        max_height = max(max_height, round(690 * SIZE[1] * width / (SIZE[0] * height)))
+    if side not in ("left", "right") or not 150 <= len(block) <= max_height + 100:
         return None
     body = block[:, 158:996]
     ink = np.abs(body.astype(np.int16) - 237).max(axis=2) > 8
@@ -68,7 +73,7 @@ def photo_box(block, side, screen_size=None):
     if not len(columns):
         return None
     x, end = int(columns[0]) + 158, int(columns[-1]) + 159
-    if not 145 <= end - x <= 560 or not 315 <= max(end - x, bottom - top) <= 690:
+    if not 145 <= end - x <= 560 or not 315 <= max(end - x, bottom - top) <= max_height:
         return None
     if abs(x - 182 if side == "left" else end - 974) > 13:
         return None
@@ -287,14 +292,14 @@ class PhotoCollector:
         self.distance = 0
         self.attempts = set()
         self.saved = {}
-        self.issues = Counter()
+        self.issues = {}
 
-    def _miss(self, reason):
-        self.issues[reason] += 1
+    def _miss(self, position, reason):
+        self.issues[position] = reason
         self.notify(reason + "，已保留消息截图")
 
     def summary(self, linked):
-        issues = self.issues.copy()
+        issues = Counter(self.issues.values())
         if len(self.saved) > linked:
             issues["与最终消息未匹配"] += len(self.saved) - linked
         if not issues and not self.attempts:
@@ -304,7 +309,7 @@ class PhotoCollector:
     def _attempted(self, position):
         return any(position + d in self.attempts for d in range(-4, 5))
 
-    def visit(self, image, shift=0, *, expected=None):
+    def visit(self, image, shift=0):
         self.distance += shift
         if image is None:
             return
@@ -323,19 +328,10 @@ class PhotoCollector:
             top = start + CHAT_BOX[1]
             region = (x, y + top, r, b + top)
             thumbnail = image.crop(region)
-            if expected is not None:
-                # Match the final, day-filtered transcript before opening a viewer.
-                key = next((position + d for d in range(-4, 5) if position + d in expected), None)
-                if key is None:
-                    continue
-                expected_side, sample = expected[key]
-                if expected_side != side or not _matches(sample, thumbnail):
-                    continue
-                position = key
-                del expected[key]
             self.attempts.add(position)
             self.notify(f"正在保存第 {len(self.attempts)} 张聊天图片")
-            result = download(self.phone, region, thumbnail, self._miss)
+            result = download(self.phone, region, thumbnail,
+                              lambda reason: self._miss(position, reason))
             if not result:
                 continue
             data, ext = result
@@ -343,47 +339,15 @@ class PhotoCollector:
             path.write_bytes(data)
             self.saved[position] = SavedPhoto(side, _sample(thumbnail), path)
 
-    def revisit(self, pages, window, *, reanchor=None):
-        """A photo can scroll off before its time divider confirms its date."""
-        pending = {}
-        for block in _blocks(pages, lambda _: None):
-            if block.edge or self._attempted(block.position):
-                continue
-            box = photo_box(block.pixels, block.side, getattr(self.phone, "screen_size", None))
-            if box:
-                pending[block.position] = (
-                    block.side, _sample(Image.fromarray(block.pixels).crop(box))
-                )
-        if not pending:
-            return
-        self.notify("正在回到当日照片所在位置")
-        current = self.phone.frame()
-        stop = self.phone.stop
-        if reanchor is not None:
-            shift = offset(current, reanchor)
-            if shift is None:
-                current, shift = _realign(self.phone, stop, reanchor, current, self.notify)
-            if shift is None or self.distance + shift < -4:
-                self._miss("回查当日照片时聊天位置未能核实")
-                return
-            self.distance += shift
-        # Walk back over the verified overlap without adding transcript pages.
-        # Bound the pass even if the handset barely moves on a swipe.
-        for _ in range(2 * len(pages) + 2):
-            self.visit(window.crop(current, self.distance), expected=pending)
-            if not pending or max(pending) + self.distance <= 0 or self.distance <= 4:
-                break
-            after = slide(self.phone, stop, -min(HISTORY_STEP, max(160, self.distance)),
-                          HISTORY_DURATION_MS, HISTORY_SETTLE_SECONDS)
-            shift = offset(after, current)
-            if shift is None:
-                after, shift = _realign(self.phone, stop, current, after, self.notify)
-            if shift is None or shift >= 0 or self.distance + shift < -4:
-                break
-            self.distance += shift
-            current = after
-        if pending:
-            self._miss("部分当日照片未能重新定位")
+    def restrict(self, first):
+        """Drop out-of-day temporary downloads and diagnostics, never phone files."""
+        for position in tuple(self.attempts):
+            if position < first:
+                self.attempts.remove(position)
+                self.issues.pop(position, None)
+                photo = self.saved.pop(position, None)
+                if photo:
+                    photo.path.unlink(missing_ok=True)
 
     def publish(self, pages, staging):
         """Recheck against final filtered blocks. Never publish discarded day-boundary images."""

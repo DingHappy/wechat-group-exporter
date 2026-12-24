@@ -543,6 +543,40 @@ class NoImeNavigationTests(unittest.TestCase):
         self.phone._enter_full_name.assert_not_called()
         self.phone.manual_open.assert_not_called()
 
+    def test_retry_prefers_stable_inbox_row_even_with_input_helper(self):
+        phone = self.phone
+        phone.manual_retry = True
+        phone._has_export_ime = Mock(return_value=True)
+        phone._capture = lambda activity: self.inbox if activity == MAIN else phone.screen
+        phone.lines = lambda image: (
+            phone.read_lines(image) if phone.activity == CHAT else
+            [(NAME, *self.row[1:]), self.time] if image.size == SIZE else
+            [("微信(1)", 10, 10, 130, 70)]
+        )
+
+        def tap(activity, action, x, y):
+            phone.activity = CHAT
+
+        phone._input = Mock(side_effect=tap)
+        self.assertIs(phone.open_group(NAME), phone.screen)
+        phone._input.assert_called_once_with(MAIN, "tap", "560", "783")
+        phone.manual_open.assert_not_called()
+        phone._enter_full_name.assert_not_called()
+        phone._has_export_ime.assert_not_called()
+
+    def test_retry_does_not_tap_a_displaced_chat_or_prompt_twice(self):
+        phone = self.phone
+        phone.manual_retry = True
+        phone._capture = Mock(side_effect=[self.inbox, phone.screen])
+        phone.lines = lambda image: [self.row, self.time] if image.size == SIZE else [
+            ("微信", 10, 10, 130, 70)
+        ]
+        with self.assertRaisesRegex(RuntimeError, "已跳过"):
+            phone.open_group(NAME)
+        phone.manual_open.assert_called_once_with(NAME)
+        self.assertFalse(phone.taps)
+        self.assertFalse(phone._activity)
+
     def test_no_tap_for_duplicate_row_similar_target_or_gray_preview(self):
         second = (self.row[0], 215, 998, 905, 1072)
         self.assertIsNone(_recent_row(self.inbox, [self.row, second], NAME))

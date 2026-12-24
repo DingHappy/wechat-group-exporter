@@ -1,4 +1,4 @@
-"""Compare local exports after recognition and publish a self-contained new copy."""
+"""Match a previous day export during capture and publish a self-contained merged copy."""
 
 import hashlib
 import re
@@ -9,11 +9,13 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
 
+import numpy as np
 import openpyxl
+from PIL import Image
 
 from chat_history import export_scope
 from chat_time import parse_clock
-from report import Message, _write_transcript
+from report import CHAT_BOX, Message, _blocks, _write_transcript
 
 
 _SCREEN = re.compile(r"图片/(?:华数)?[0-9]{6,9}\.png")
@@ -88,6 +90,106 @@ def _read(path, group, scope):
     finally:
         book.close()
     return rows, list(photos.values())
+
+
+def _same_crop(path, pixels):
+    """Only use individual local crops. Allow a rescaled screen to shift by a pixel."""
+    with Image.open(path) as image:
+        if image.width != CHAT_BOX[2] or abs(image.height - len(pixels)) > 2:
+            return False
+        saved = np.asarray(image.convert("RGB"))
+    if np.array_equal(saved, pixels):
+        return True
+    # Vertical interpolation can move ink into a neighbouring row. Limit
+    # both the pixel error and the net change in each short column segment
+    # so that one changed digit cannot hide in a mostly blank screenshot.
+    for dy in (0, -1, 1):
+        a, b = saved[max(0, dy):], pixels[max(0, -dy):]
+        n = min(len(a), len(b))
+        if n < 10:
+            continue
+        diff = a[:n].astype(np.int16) - b[:n]
+        error = np.abs(diff)
+        if error.max() > 110 or error.mean() > 1.7:
+            continue
+        integral = np.cumsum(diff, axis=0, dtype=np.int32)
+        if np.abs(integral[8:] - integral[:-8]).max() < 180:
+            return True
+    return False
+
+
+def _missing_photo(row, screen_size):
+    if row.photo or row.item.kind != "图文或其他":
+        return False
+    from chat_photos import photo_box
+    from report import message_spans
+
+    with Image.open(row.screen) as image:
+        if image.width != CHAT_BOX[2] or image.height > 1100:
+            return False
+        pixels = np.asarray(image.convert("RGB"))
+    return any(photo_box(pixels[a:b], side, screen_size) for a, b, side in message_spans(pixels))
+
+
+@dataclass(frozen=True)
+class HistoryTail:
+    """A previous full-day export, scoped to one group and phone date."""
+    rows: list[Row]
+    start: int
+    download_photos: bool
+
+    def match(self, pages, position, label, screen_size):
+        """Confirm the last clock AND every old bubble under it in order."""
+        try:
+            if parse_clock(label).isoformat(timespec="minutes") != self.rows[-1].clock:
+                return None
+            blocks = (b for b in _blocks(pages, lambda _: None) if b.position >= position - 2)
+            marker = next(blocks)
+            if (marker.side != "center" or abs(marker.position - position) > 2
+                    or not _same_crop(self.rows[-1].divider, marker.pixels)):
+                return None
+            for row in self.rows[self.start:]:
+                last = next(blocks)
+                if last.edge or not _same_crop(row.screen, last.pixels):
+                    return None
+            if self.download_photos:
+                # A previous run may have saved only screenshots. Leave those
+                # messages available for download, even if no text was added.
+                for i, row in enumerate(self.rows):
+                    if _missing_photo(row, screen_size):
+                        if i < self.start:
+                            return None
+                        return Overlap(position, None, False, len(self.rows) - self.start)
+            gap = (marker.position + len(marker.pixels), last.position + len(last.pixels))
+            return Overlap(position, gap, next(blocks, None) is None)
+        except (StopIteration, ValueError, OSError, Image.DecompressionBombError):
+            return None
+
+
+@dataclass(frozen=True)
+class Overlap:
+    position: int
+    # Keep the clock to date new replies, hiding only the verified old bubbles.
+    skip: tuple[int, int] | None
+    unchanged: bool
+    replayed: int = 0
+
+
+def history_tail(path, group, scope, download_photos):
+    """Fall back to the normal scan if the saved evidence cannot prove continuity."""
+    try:
+        rows, _ = _read(path, group, scope)
+    except Exception:
+        return None
+    if not rows or not rows[-1].clock or not rows[-1].divider:
+        return None
+    start = len(rows) - 1
+    while start and rows[start - 1].clock == rows[-1].clock:
+        start -= 1
+    if any(row.screen.name.startswith("华数") or row.item.kind == "边界片段"
+           for row in rows[start:]):
+        return None
+    return HistoryTail(rows, start, download_photos)
 
 
 def _keys(rows, digest):
@@ -207,13 +309,36 @@ def _publish(folder, group, scope, rows, extras, added, report):
     report.update(rows=table.count, texts=texts, added=added)
 
 
-def _merge(previous, fresh, merged, group, scope, report):
+def _resume(old, new, digest, overlap):
+    if overlap is None:
+        return _combine(old, new, digest)
+    # A masked prefix is already accounted for. Even an identical reply is new.
+    count = overlap.replayed
+    if not count:
+        return old + new, False
+    # Old rows kept for a missing photo were verified against individual
+    # messages. A rescaled thumbnail may have a different PNG digest.
+    if len(new) < count or len(old) < count or any(
+        b.screen.name.startswith("华数") or a.clock != b.clock
+        for a, b in zip(old[-count:], new[:count])
+    ):
+        return _combine(old, new, digest)
+    rows = old.copy()
+    upgraded = False
+    for n, row in enumerate(new[:count], len(old) - count):
+        if row.photo and not rows[n].photo:
+            rows[n] = row
+            upgraded = True
+    return rows + new[count:], upgraded
+
+
+def _merge(previous, fresh, merged, group, scope, report, *, overlap=None):
     old, old_files = _read(previous, group, scope)
     new, new_files = _read(fresh / "聊天记录.xlsx", group, scope)
     if not old or not new:
         return fresh
     digest = lru_cache(maxsize=None)(_digest)
-    rows, upgraded = _combine(old, new, digest)
+    rows, upgraded = _resume(old, new, digest, overlap)
     added = len(rows) - len(old)
     known = {digest(p) for p in old_files}
     if not added and not upgraded and all(digest(p) in known for p in new_files):
@@ -227,7 +352,7 @@ def _merge(previous, fresh, merged, group, scope, report):
     return merged
 
 
-def save_with_history(destination, previous, group, scope, write, tell):
+def save_with_history(destination, previous, group, scope, write, tell, *, overlap=None):
     """Publish exactly one directory on success, or none for a full replay."""
     with tempfile.TemporaryDirectory(prefix=".merge-", dir=destination.parent) as tmp:
         fresh = Path(tmp) / "fresh"
@@ -235,7 +360,7 @@ def save_with_history(destination, previous, group, scope, write, tell):
         report = write(fresh)
         tell("正在与同群历史记录核对")
         try:
-            result = _merge(previous, fresh, Path(tmp) / "merged", group, scope, report)
+            result = _merge(previous, fresh, Path(tmp) / "merged", group, scope, report, overlap=overlap)
         except Exception:
             # An unreadable workbook or a moved image must not lose the new capture.
             report["merge_warning"] = True

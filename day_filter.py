@@ -49,7 +49,7 @@ def divider_kind(text):
     return None
 
 
-def dividers(image, reader):
+def dividers(image, reader, *, clocks=None):
     """Use only isolated centered gray WeChat labels, not bubbles or the status bar."""
     chat = pixels(image)
     ink = chat[:, :, 0] < 221
@@ -72,25 +72,35 @@ def dividers(image, reader):
         limit = 6.8 if text.strip().startswith(("凌晨", "早上", "上午", "中午", "下午", "晚上")) else 4.6
         if kind == "current" and right - left > limit * height:
             continue
+        if clocks is not None and kind == "current":
+            clocks[top] = text
         yield top, bottom, kind
 
 
 class DayFilter:
     """Positions are relative to the top of the latest screen, before any swipes."""
 
-    def __init__(self, reader):
+    def __init__(self, reader, history=None):
         self.reader = reader
         self.distance = 0
         self.first = None
+        self.history = history
+        self.overlap = None
 
-    def observe(self, image, shift):
+    def observe(self, image, shift, *, pages=None, screen_size=None):
         self.distance += shift
-        for top, bottom, kind in reversed(list(dividers(image, self.reader))):
+        clocks = {}
+        for top, bottom, kind in reversed(list(dividers(image, self.reader, clocks=clocks))):
             if kind == "older":
                 if self.first is not None and self.first < bottom - self.distance:
                     self.first = None
                 return True
             position = top - self.distance
+            if self.history and pages and top in clocks:
+                self.overlap = self.history.match(pages, position, clocks[top], screen_size)
+                if self.overlap:
+                    self.first = self.overlap.position
+                    return True
             if self.first is None or position < self.first:
                 self.first = position
         return False
@@ -99,10 +109,16 @@ class DayFilter:
         if self.first is None:
             return None
         start = max(0, self.first + distance - 3)
-        if not start:
+        skip = self.overlap.skip if self.overlap else None
+        if not start and not skip:
             return image
         result = image.copy()
-        result.paste((BACKGROUND,) * 3, (0, CHAT_TOP, CHAT_WIDTH, min(CHAT_BOTTOM, CHAT_TOP + start)))
+        if start:
+            result.paste((BACKGROUND,) * 3, (0, CHAT_TOP, CHAT_WIDTH, min(CHAT_BOTTOM, CHAT_TOP + start)))
+        if skip:
+            top, end = max(0, skip[0] + distance), min(HEIGHT, skip[1] + distance)
+            if top < end:
+                result.paste((BACKGROUND,) * 3, (0, CHAT_TOP + top, CHAT_WIDTH, CHAT_TOP + end))
         return result
 
     def restrict(self, pages):
@@ -116,7 +132,7 @@ class DayFilter:
             start = self.first + distance
             if start >= (shift or HEIGHT):
                 break
-            if start > 3:
+            if start > 3 or (self.overlap and self.overlap.skip):
                 with Image.open(path) as frame:
                     cropped = self.crop(frame, distance)
                 cropped.save(path, compress_level=2)

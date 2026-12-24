@@ -10,8 +10,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+import numpy as np
 from openpyxl import load_workbook
-from PIL import Image
+from PIL import Image, ImageDraw
 from PySide6.QtWidgets import QApplication
 
 from batch import Job, run_job
@@ -48,7 +49,7 @@ class MergeTests(unittest.TestCase):
         self.lines = self.chats[group]
         return "已采集。"
 
-    def revisit(self, *args, **kwargs):
+    def restrict(self, first):
         pass
 
     def summary(self, saved):
@@ -93,6 +94,21 @@ class MergeTests(unittest.TestCase):
 
     def recent(self):
         return find_previous(self.root, (GROUP,), SCOPE)[GROUP]
+
+    def test_local_crop_allows_vertical_resampling_but_not_a_changed_digit(self):
+        from history_merge import _same_crop
+
+        path = self.root / "message.png"
+        image = Image.new("RGB", (1124, 210), "#ededed")
+        ImageDraw.Draw(image).text((210, 78), "36.7", fill="black")
+        image.save(path)
+        pixels = np.asarray(image)
+        # Model a fractional vertical displacement after resizing Android's frame.
+        other = (pixels.astype(float) * .7 + np.roll(pixels, 1, axis=0) * .3).astype(np.uint8)
+        self.assertTrue(_same_crop(path, other))
+        changed = Image.new("RGB", image.size, "#ededed")
+        ImageDraw.Draw(changed).text((210, 78), "36.9", fill="black")
+        self.assertFalse(_same_crop(path, np.asarray(changed)))
 
     def test_replay_then_overlap_and_another_replay(self):
         self.export(["@上午9:05", "早", "收到", "收到"])

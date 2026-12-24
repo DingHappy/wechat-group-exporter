@@ -30,8 +30,12 @@ def _image(path, width, height):
 def picture_button(panel, source, *, large=False):
     message = panel.review.data["messages"][source-1]
     path = panel.review.picture(source)
-    preview = _image(path, 156 if large else 100, 118 if large else 74)
     title = message["photo_kind"] + f"  ·  消息 {source:02d}"
+    return local_picture(panel, path, title, large=large)
+
+
+def local_picture(panel, path, title, *, large=False):
+    preview = _image(path, 156 if large else 100, 118 if large else 74)
 
     def view():
         dialog = QDialog(panel)

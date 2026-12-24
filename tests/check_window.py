@@ -45,7 +45,8 @@ with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as d:
             app.exit(2)
             return
         assert len(list(root.rglob("*.xlsx"))) == 2
-        assert w.exports_tab.isChecked() and len(w.exports_list.items) == 2
+        assert w.nav_results.isChecked() and len(w.results_page.groups) == 2
+        w.nav_group.click()
         w.all_pages.click()
         w.start.click()
         QTimer.singleShot(50, second)
@@ -63,7 +64,7 @@ with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as d:
             and len(models[-1].opened) == 1
             and len(list(root.rglob("*.xlsx"))) == 3
             and w.start.isEnabled()
-            and w.exports_tab.isChecked() and len(w.exports_list.items) == 3
+            and w.nav_results.isChecked() and len(w.exports_list.items) == 3
         )
         w.close()
         app.exit(0 if result else 3)

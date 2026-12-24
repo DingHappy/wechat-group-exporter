@@ -42,7 +42,7 @@ class FollowupTest(TestCase):
         self.old = f.Record(31, 7, "小张", 2, "检查开关", ("upload/service/service-a.jpg",), "req")
         self.time = "2025-04-01T09:20:00.000+08:00"
         self.day = f.Day("示例群", "2025-04-01", 55, 7, "小张", (self.old,), (self.time,))
-        self.saved = health.Stored(42, health.Reading(self.time, 108, 69, None), 7, 7)
+        self.saved = health.Stored(42, health.Reading(self.time, 108, 69, None, 72), 7, 7)
         self.net = patch("http.client.HTTPSConnection").start()
         self.addCleanup(patch.stopall)
 
@@ -166,7 +166,7 @@ class FollowupTest(TestCase):
         self.assertNotIn("update_", op)
         self.assertEqual(vars_["vital0"], dict(
             lead_id=55, measured_at=self.time, systolic_mmhg=108, diastolic_mmhg=69,
-            temperature_c=None, created_by_site_user_id=7, updated_by_site_user_id=7))
+            temperature_c=None, heart_rate_bpm=72, created_by_site_user_id=7, updated_by_site_user_id=7))
         self.assertNotIn("心率", vars_["entry0"]["note"])
         self.assertIn("心率 72", vars_["entry1"]["note"])
         self.assertNotEqual(vars_["entry1"]["request_id"],vars_["entry0"]["request_id"])
@@ -336,7 +336,8 @@ class FollowupTest(TestCase):
         day = replace(self.day, records=(replace(self.old, note=e.note),))
         e, = batch.entries(self.review, day)
         for bad in [(), (replace(self.saved, creator=99),), (replace(self.saved, id=44),),
-                    (replace(self.saved, reading=replace(self.saved.reading, low=65)),)]:
+                    (replace(self.saved, reading=replace(self.saved.reading, low=65)),),
+                    (replace(self.saved, reading=replace(self.saved.reading, heart_rate_bpm=None)),)]:
             with patch.object(f, "lookup", side_effect=[day, replace(day, health_rows=bad)]), \
                     patch.object(f, "graphql", return_value={"health0":{"id":42}}) as graph, \
                     self.assertRaisesRegex(crm.CrmError, "尚未确认"):
@@ -356,7 +357,7 @@ class FollowupTest(TestCase):
         self.assertIn("补填实测时间", batch.entries(self.review, self.day)[1].blocked)
         self.net.assert_not_called()
 
-    def test_pending_and_pulse_only_never_read_or_insert_health(self):
+    def test_only_confirmed_readings_including_pulse_query_health(self):
         def get_times():
             with patch.object(f, "lookup") as get:
                 batch.lookup(self.review, self.day.date)
@@ -366,12 +367,45 @@ class FollowupTest(TestCase):
         self.assertEqual(get_times(), (self.time,))
         self.review.save_vital(0, 1, reading(heart_rate=88))
         self.review.confirm_vital(0)
-        self.assertEqual(get_times(), ())
+        self.assertEqual(get_times(), (self.time,))
         e, = batch.entries(self.review, self.day)
         self.assertTrue(e.needs_service)
         self.assertIn("心率 88", e.note)
         self.assertFalse(e.blocked)
-        self.assertIsNone(e.vital)
+        self.assertEqual(e.vital, health.Reading(self.time, None, None, None, 88))
+        self.net.assert_not_called()
+
+    def test_heart_rate_conflict_or_partial_old_pressure_is_not_overwritten(self):
+        self.review.confirm_vital(0)
+        for rate in (None, 73):
+            old = replace(self.saved, reading=replace(self.saved.reading, heart_rate_bpm=rate))
+            day = replace(self.day, health_rows=(old,))
+            entry, = batch.entries(self.review, day)
+            self.assertIn("同一时刻", entry.blocked)
+            self.assertIsNone(entry.vital)
+        self.assertEqual(health.existing((self.saved,), replace(self.saved.reading, heart_rate_bpm=None)), 42)
+        self.net.assert_not_called()
+
+    def test_confirmed_measurement_round_trip_and_repeat(self):
+        for values in (reading(temperature=36.7), reading(heart_rate=78), reading(108, 69, 36.7, 78)):
+            with self.subTest(values=values):
+                self.review.save_vital(0, 1, values)
+                self.review.confirm_vital(0)
+                entry, = batch.entries(self.review, self.day)
+                sent = replace(self.old, id=54, version=1, note=entry.note, photos=())
+                row = dict(values, lead_id=55, measured_at=self.time, id=42,
+                           created_by_site_user_id=7, updated_by_site_user_id=7)
+                query = Mock(side_effect=[{"rows": [row]}, {"rows": []}])
+                stored = health.fetch(query, 55, (self.time,))
+                after = replace(self.day, records=(sent,), health_rows=stored)
+                with patch.object(f, "lookup", side_effect=[self.day, after]), patch.object(
+                        f, "graphql", return_value={"row0": {"id": 54}, "health0": {"id": 42}}) as graph:
+                    receipt = batch.submit(self.review, self.day, [batch.Selection(entry, ())], {})
+                operation, args = graph.call_args.args
+                self.assertIn("insert_auth_crm_lead_vital_signs_one", operation)
+                self.assertEqual(args["vital0"], {k: v for k, v in row.items() if k != "id"})
+                self.assertEqual(receipt.health, stored)
+                self.assertTrue(batch.entries(self.review, after)[0].blocked)
         self.net.assert_not_called()
 
     def test_temperature_and_explicit_time_override(self):
@@ -417,6 +451,8 @@ class FollowupTest(TestCase):
         self.assertEqual(health.fetch(query, 55, ()), ())
         query.assert_not_called()
         self.assertEqual(health.fetch(query, 55, (self.time,)), (self.saved,))
+        self.assertIn("heart_rate_bpm", query.call_args.args[0])
+        self.assertIn("temperature_c", query.call_args.args[0])
         self.assertEqual(query.call_args.args[1], dict(lead=55, after=42, times=(self.time,)))
         for changes in [dict(lead_id=78), dict(measured_at="2025-04-01T02:20:00Z")]:
             bad = Mock(return_value={"rows":[dict(row, **changes)]})

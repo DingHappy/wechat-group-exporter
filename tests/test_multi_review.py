@@ -160,7 +160,28 @@ class MultiReviewTests(TestCase):
         (entry, photos), = fb.preview_cards(g.review, day)
         self.assertEqual((entry.kind, photos, entry.vital.high), ("测量", (2,), 113))
         self.assertIn("心率 72", entry.note)
+        self.assertEqual(entry.vital.heart_rate_bpm, 72)
         self.assertEqual(fb.counts(Review.load(g.review.file)), (0, 1))
+
+    def test_confirmed_thermometer_photo_syncs_without_pressure_or_pulse(self):
+        from work_orders.vitals import reading
+
+        g = self.groups[0]
+        self.add_photos(g, "green")
+        w = self.prepare_batch()
+        self.vision.return_value = ("体温计", reading(temperature=36.7))
+        self.process_batch(w)
+        w.confirm([(0, 1)])
+        with patch.object(api, "lookup", side_effect=self.lookup):
+            day = fb.lookup(g.review, g.day)
+        (entry, photos), = fb.preview_cards(g.review, day)
+        self.assertEqual(photos, (2,))
+        self.assertIn("体温 36.7", entry.note)
+        payload = entry.vital.payload(day.lead, day.owner)
+        self.assertEqual(payload["temperature_c"], 36.7)
+        self.assertIsNone(payload["heart_rate_bpm"])
+        self.assertIsNone(payload["systolic_mmhg"])
+        self.assertIsNone(payload["diastolic_mmhg"])
 
     def test_accessibility_changes_paid_scope_without_a_mouse_click(self):
         (first,) = self.add_photos(self.groups[0], "blue")

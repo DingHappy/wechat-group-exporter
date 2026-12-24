@@ -4,6 +4,7 @@ import io
 import tempfile
 import threading
 import unittest
+from datetime import date
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -102,7 +103,7 @@ class ChatPhotoTests(unittest.TestCase):
             self.photos.visit(self.frame)
             pages = []
             add_page(self.frame, 0, self.root, pages)
-            self.photos.revisit(pages, Mock())
+            self.assertFalse(self.photos.publish(pages, self.root))
             fetch.assert_not_called()
             self.phone.frame.assert_not_called()
             for left in (x, x + 343):
@@ -111,20 +112,38 @@ class ChatPhotoTests(unittest.TestCase):
             self.photos.visit(self.frame)
             fetch.assert_called_once()
 
-    def test_revisit_does_not_stop_just_short_of_latest_photo(self):
-        from day_filter import DayFilter
+    def test_tall_photo_on_short_phone_is_saved_before_first_swipe(self):
+        frame, box = scene(start=1350)
+        x, y = box[:2]
+        frame.paste(self.thumb.resize((434, 701)), (x, y))
+        frame.info.update(rescaled=True, composer_top=2141)
+        self.phone.screen_size = (1080, 1920)
+        self.phone.local_date.return_value = date(2026, 1, 1)
+        older = Image.new("RGB", SIZE, "#ededed")
+        calls = []
 
-        window = DayFilter(Mock())
-        window.first = -200
-        pages = []
-        add_page(self.frame, 0, self.root, pages)
-        self.photos.visit(None, 70)
-        self.phone.frame.return_value = Image.new("RGB", SIZE, "#ededed")
-        with (patch("chat_photos.slide", return_value=self.frame),
-              patch("chat_photos.offset", return_value=-70),
-              patch("chat_photos.download", return_value=(self.data, "jpg")) as fetch):
-            self.photos.revisit(pages, window)
-            fetch.assert_called_once()
+        def save(phone, region, thumbnail, notify):
+            calls.append("save")
+            self.assertEqual(thumbnail.size, (434, 701))
+            return photo_bytes(thumbnail), "jpg"
+
+        def swipe(*args, **kwargs):
+            calls.append("swipe")
+            return older
+
+        with (patch("capture.latest", return_value=frame),
+              patch("capture.slide", side_effect=swipe),
+              patch("capture.offset", return_value=1000),
+              patch("day_filter.dividers", side_effect=[[], [(60, 88, "older"), (240, 268, "current")]]),
+              patch("chat_photos.download", side_effect=save)):
+            run_job(Job(("示例群",), self.root, today_only=True, download_photos=True),
+                    self.phone, self.stop, self.notify)
+        self.assertEqual(calls, ["save", "swipe"])
+        self.phone.frame.assert_not_called()
+        path = next(self.root.rglob("聊天记录.xlsx"))
+        photo = next(self.root.rglob("*.jpg"))
+        self.assertEqual(read_transcript(path)[1][-1]["photo"], photo.name)
+        self.assertIn(photo.name, path.with_suffix(".md").read_text(encoding="utf-8-sig"))
 
     def test_return_from_sticker_viewer_requires_same_chat_and_thumbnail(self):
         self.phone._focus.return_value = STICKER_VIEWER
@@ -155,53 +174,47 @@ class ChatPhotoTests(unittest.TestCase):
                     day_filter=window, photos=self.photos)
             fetch.assert_not_called()
 
-    def test_revisit_only_after_day_confirmed_and_thumbnail_matches(self):
+    def test_unconfirmed_photo_before_first_clock_not_published_or_counted(self):
         from day_filter import DayFilter
 
         window = DayFilter(Mock())
-        window.first = -1100
         pages = []
-        add_page(self.frame, 0, self.root, pages)
-        # A previously unlabelled photo has scrolled off the older frame.
-        self.photos.visit(None, 1600)
-        older = Image.new("RGB", SIZE, "#ededed")
-        self.phone.frame.return_value = older
-        returned, _ = scene(start=1420)
-        with (patch("chat_photos.slide", return_value=returned),
-              patch("chat_photos.offset", return_value=-700),
+        current, box = scene(start=1400, seed=89)
+        current.paste(self.frame.crop((0, 520, 1124, 1000)), (0, 520))
+        with (patch("capture.latest", return_value=current),
+              patch("day_filter.dividers", return_value=[(900, 928, "current")]),
               patch("chat_photos.download", return_value=(self.data, "jpg")) as fetch):
-            self.photos.revisit(pages, window)
-            self.photos.revisit(pages, window)
-            fetch.assert_called_once()
-        self.assertEqual(list(self.photos.saved), [520 - 298])
+            collect(self.phone, "示例群", 1, self.root, pages, self.stop, self.notify,
+                    day_filter=window, photos=self.photos)
+        self.assertEqual(fetch.call_count, 2)
+        self.photos.restrict(window.first)
+        self.assertEqual(len(list(self.root.glob("*.jpg"))), 1)
+        report = write_report(self.root / "out", "示例群", window.restrict(pages), "",
+                              self.notify, photos=self.photos)
+        self.assertEqual((report["rows"], report["photos"], report["attempts"]), (1, 1, 1))
+        self.assertFalse(report["photo_note"])
 
-    def test_revisit_after_interrupted_alignment_requires_verified_anchor(self):
-        from day_filter import DayFilter
+    def test_no_day_marker_discards_pending_files_and_does_not_revisit(self):
+        self.phone.local_date.return_value = date(2026, 1, 1)
+        with (patch("capture.latest", return_value=self.frame),
+              patch("capture.slide", return_value=Image.new("RGB", SIZE, "#ededed")),
+              patch("capture.offset", return_value=1000),
+              patch("day_filter.dividers", side_effect=[[], [(60, 88, "older")]]),
+              patch("chat_photos.download", return_value=(self.data, "jpg")) as fetch):
+            run_job(Job(("示例群",), self.root, today_only=True, download_photos=True),
+                    self.phone, self.stop, self.notify)
+        fetch.assert_called_once()
+        self.phone.frame.assert_not_called()
+        self.assertTrue(any(e.args[0] == "empty" for e in self.notify.call_args_list))
+        self.assertFalse(list(self.root.iterdir()))
 
-        window = DayFilter(Mock())
-        window.first = 10
+    def test_saved_photo_cannot_be_linked_to_changed_thumbnail(self):
         pages = []
-        add_page(self.frame, 0, self.root, pages)
-        with (patch("chat_photos.offset", return_value=None),
-              patch("chat_photos._realign", return_value=(self.frame, None)),
-              patch("chat_photos.download") as fetch):
-            self.photos.revisit(pages, window, reanchor=self.frame)
-            fetch.assert_not_called()
-        with patch("chat_photos.download", return_value=(self.data, "jpg")) as fetch:
-            self.photos.revisit(pages, window, reanchor=self.frame)
-            fetch.assert_called_once()
-
-    def test_revisit_cannot_open_a_different_photo_at_the_same_position(self):
-        from day_filter import DayFilter
-
-        window = DayFilter(Mock())
-        window.first = 10
-        pages = []
-        add_page(self.frame, 0, self.root, pages)
-        self.phone.frame.return_value = scene(seed=123)[0]
-        with patch("chat_photos.download") as fetch:
-            self.photos.revisit(pages, window)
-            fetch.assert_not_called()
+        add_page(scene(seed=123)[0], 0, self.root, pages)
+        with patch("chat_photos.download", return_value=(self.data, "jpg")):
+            self.photos.visit(self.frame)
+        self.assertFalse(self.photos.publish(pages, self.root))
+        self.assertIn("未匹配", self.photos.summary(0))
 
     def test_bubbles_stickers_and_partial_images_are_skipped(self):
         with patch("chat_photos.download") as fetch:
@@ -286,7 +299,7 @@ class ChatPhotoTests(unittest.TestCase):
     def test_empty_album_is_distinct_from_no_candidate(self):
         self.assertIn("未识别到完整", self.photos.summary(0))
         with patch("chat_photos._album", return_value=set()):
-            self.assertIsNone(_new_file(self.phone, set(), _sample(self.thumb), self.photos._miss))
+            self.assertIsNone(_new_file(self.phone, set(), _sample(self.thumb), lambda reason: self.photos._miss(0, reason)))
         self.assertIn("未发现新增照片", self.photos.summary(0))
 
     def test_menu_fallback_never_guesses_an_ambiguous_or_unchanged_action(self):

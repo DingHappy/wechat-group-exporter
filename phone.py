@@ -33,6 +33,10 @@ class GroupNeedsReview(RuntimeError):
     """A named chat needs help before its first page can be captured."""
 
 
+class PageChanged(RuntimeError):
+    """WeChat changed screens during a guarded interaction."""
+
+
 def _normal(text: str) -> str:
     return "".join(unicodedata.normalize("NFKC", text).split())
 
@@ -325,7 +329,7 @@ class Phone:
     def _require(self, expected: str) -> None:
         self._wait()
         if not expected or self._focus() != expected:
-            raise RuntimeError("手机页面发生变化，请保持微信在前台。" + RETRY)
+            raise PageChanged("手机页面发生变化，请保持微信在前台。" + RETRY)
 
     def _screen(self, activity: str) -> Image.Image:
         self._require(activity)
@@ -561,11 +565,12 @@ class Phone:
         return "输入助手安装成功，已可搜索完整中文群名。"
 
     def _defer_review(self) -> bool:
-        return len(self.batch_targets) > 1 and not self.manual_retry
+        # Batch navigation must not prompt mid-search. An explicit retry owns
+        # its one manual fallback at the open_group boundary.
+        return len(self.batch_targets) > 1 or self.manual_retry
 
     def _request_open(self, name: str) -> None:
-        if self._defer_review():
-            raise GroupNeedsReview("未能自动定位群聊，需要手动打开。")
+        self._wait()
         if not self.manual_open:
             raise RuntimeError("请在手机微信中打开目标群并收起键盘，再开始导出。无需安装输入法。")
         if not self.manual_open(name):
@@ -574,11 +579,13 @@ class Phone:
         self._wait()
 
     def _open_manually(self, name: str) -> Image.Image:
+        if self._defer_review():
+            raise GroupNeedsReview("未能自动定位群聊，需要手动打开。")
         self._request_open(name)
         return self._finish_open(name, manual=True)
 
     def _open_from_inbox(self, name: str, image: Image.Image) -> Image.Image:
-        if self._has_export_ime():
+        if not self.manual_retry and self._has_export_ime():
             return self._search(name)
         if self.search_progress:
             self.search_progress(name, "正在从微信消息列表查找群聊")
@@ -589,9 +596,15 @@ class Phone:
             if (current.crop(row).tobytes() == image.crop(row).tobytes()
                     and current.crop(TITLE).tobytes() == image.crop(TITLE).tobytes()):
                 x, y, right, bottom = row
+                if self.manual_retry and self.search_progress:
+                    self.search_progress(name, "已在消息列表找到目标群，正在进群核对")
                 self._input(MAIN, "tap", str((x + right) // 2), str((y + bottom) // 2))
                 return self._finish_open(name, guided=True)
             return self._open_manually(name)
+        if self.manual_retry and self._has_export_ime():
+            if self.search_progress:
+                self.search_progress(name, "正在用完整群名搜索")
+            return self._search(name)
         code = _search_code(name, self.batch_targets)
         if not code:
             return self._open_manually(name)
@@ -718,7 +731,8 @@ class Phone:
             if self.search_ocr is not None and self.search_progress:
                 self.search_progress(name, "正在核对群聊标题")
         return self._finish_open(
-            name, guided=bool(code and result is not None), manual=result is None
+            name, guided=bool(code and result is not None),
+            manual=result is None and not self.manual_retry,
         )
 
     def _finish_open(self, name: str, *, guided=False, manual=False) -> Image.Image:
@@ -750,10 +764,13 @@ class Phone:
             raise GroupNeedsReview("仍停在搜索页，未开始采集。" + RETRY)
         if guided:
             return self._open_manually(name)
-        if (image is None or not self._has_toolbar(image)
-                or (activity == MAIN and any(_inbox_title(t) for t in self._headings(image)))):
+        if image is not None and activity == MAIN and any(
+            _inbox_title(t) for t in self._headings(image)
+        ):
+            raise GroupNeedsReview("手机仍在微信消息列表。请先点开目标群，再点「单独补导」。")
+        if image is None or not self._has_toolbar(image):
             raise GroupNeedsReview("未进入可导出的聊天页面。" + RETRY)
-        if self._defer_review():
+        if self._defer_review() and not (self.manual_retry and manual):
             raise GroupNeedsReview("未能自动核对群标题。")
         if self.manual_retry and any(
             self._matches_target(text, other) for text in self._headings(image)
@@ -779,11 +796,20 @@ class Phone:
         name = name.strip()
         if not name:
             raise ValueError("请填写群名。")
-        if self.manual_retry:
-            # The phone may still show the last successful group. Require a
-            # fresh manual open and recheck the screen, never reuse a frame.
+        if not self.manual_retry:
+            return self._navigate(name)
+        try:
             self._wait()
-            return self._open_manually(name)
+            if self.search_progress:
+                self.search_progress(name, "正在自动补导，核对当前微信页面")
+            return self._navigate(name)
+        except (GroupNeedsReview, PageChanged):
+            # Only a navigation failure should prompt. Cancellation, USB and
+            # input-method restoration errors must propagate without a dialog.
+            self._request_open(name)
+            return self._finish_open(name, manual=True)
+
+    def _navigate(self, name: str) -> Image.Image:
         if not self._focus():
             self._shell(
                 "am",
@@ -809,6 +835,8 @@ class Phone:
                     return self._open_from_inbox(name, image)
                 if (any(self._matches_target(text, name) for text in headings)
                         or self.verify_title(image, name)):
+                    if self.manual_retry:
+                        return self._finish_open(name)
                     return self._attach(image, activity, name)
                 if activity == MAIN:
                     if not any(re.fullmatch(r".+\([1-9][0-9]*人?\)", text) for text in headings):

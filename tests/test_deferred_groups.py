@@ -107,18 +107,61 @@ class DeferredGroupTests(unittest.TestCase):
         names = ("正常甲", "搜不到", "重名", "正常乙")
         self.device.title = names[-1]
         self.device.activity = CHAT
-        self.device.manual_open.return_value = True
+
+        def wrong_group(name):
+            self.device.activity = CHAT
+            self.device.title = names[-1]
+            return True
+
+        self.device.manual_open.side_effect = wrong_group
         self.assertEqual(self.export((names[1],), review_targets=names)[0],
                          ("deferred", names[1]))
+        self.device.manual_open.assert_called_once_with(names[1])
         self.device.confirm_chat.assert_not_called()
         self.writer.assert_not_called()
         self.device.title = names[1]
         self.assertEqual(self.export((names[1],), review_targets=names)[0], ("saved", names[1]))
         self.assertEqual(self.writer.call_count, 1)
         self.assertEqual(self.device._target, names[1])
-        self.assertEqual(self.device.searches, [])
+        self.assertEqual(self.device.searches, [names[1]])
+        self.device.manual_open.assert_called_once_with(names[1])
         with self.assertRaises(ValueError):
             self.export(("不在范围",), review_targets=names)
+
+    def test_retry_searches_missing_rows_and_continues_after_skip(self):
+        names = ("正常甲", "搜不到", "正常乙", "重名")
+        self.assertEqual(self.export(names[1:], review_targets=names), [
+            ("deferred", "搜不到"), ("saved", "正常乙"),
+            ("deferred", "重名"), ("end", "")])
+        self.assertEqual(self.device.searches, list(names[1:]))
+        self.assertEqual([a.args[0] for a in self.device.manual_open.call_args_list],
+                         ["搜不到", "重名"])
+        self.device.confirm_chat.assert_not_called()
+        self.assertEqual(self.writer.call_count, 1)
+
+    def test_retry_manual_fallback_rechecks_fresh_title_after_failed_search(self):
+        def open_manually(name):
+            self.assertEqual(self.device.searches, [name])
+            self.device.activity = CHAT
+            self.device.title = name
+            return True
+
+        self.device.manual_open.side_effect = open_manually
+        for name in ("搜不到", "标题不清"):
+            self.device.searches.clear()
+            self.device.manual_open.reset_mock()
+            self.assertEqual(self.export((name,), review_targets=(name,))[0], ("saved", name))
+            self.device.manual_open.assert_called_once_with(name)
+            self.assertEqual(self.device._target, name)
+        self.device.confirm_chat.assert_not_called()
+
+    def test_retry_device_failure_and_stop_do_not_prompt(self):
+        with patch.object(self.device, "_navigate", side_effect=RuntimeError("USB 已断开")):
+            self.assertEqual(self.export(("甲",), review_targets=("甲",))[0], ("error", "甲"))
+        self.device.stop.set()
+        with self.assertRaises(InterruptedError):
+            self.device.open_group("甲")
+        self.device.manual_open.assert_not_called()
 
     def test_single_group_still_prompts_and_skip_in_retry_remains_pending(self):
         self.assertEqual(self.export(("搜不到",))[0], ("error", "搜不到"))
@@ -176,7 +219,8 @@ class PendingUiTests(unittest.TestCase):
 
     def test_choose_subset_keep_original_selection_and_do_not_rerun_success(self):
         host = self.host
-        self.assertTrue(host.exports_tab.isChecked())
+        self.assertTrue(host.nav_results.isChecked() and host.results_page.isVisible())
+        self.assertEqual([g.name for g in host.results_page.groups], list(self.names))
         self.assertEqual(host.pending_button.text(), "待处理 2")
         self.assertTrue(host.pending_button.isVisible() and host.pending_button.isEnabled())
         self.assertEqual((host.progress.value(), host.success, host.error_groups), (3, 1, 0))
