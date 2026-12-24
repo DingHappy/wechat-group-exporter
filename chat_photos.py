@@ -72,24 +72,13 @@ def needs_extra_overlap(chat, screen_size):
     return False
 
 
-def photo_box(block, side, screen_size=None):
-    """Only accept an avatar-aligned, complete, textured rectangle. Ignore cards and bubbles."""
-    # The frame is resized to SIZE independently on each axis. On shorter
-    # handsets a portrait thumbnail is taller at the same normalized width.
-    max_height = 690
-    if isinstance(screen_size, tuple):
-        width, height = screen_size
-        max_height = max(max_height, round(690 * SIZE[1] * width / (SIZE[0] * height)))
-    if side not in ("left", "right") or not 150 <= len(block) <= max_height + 100:
-        return None
-    body = block[:, 158:996]
-    ink = np.abs(body.astype(np.int16) - 237).max(axis=2) > 8
+def _photo_bounds(ink, side, max_height):
     runs = _runs(ink.sum(axis=1) > 130, 4)
     large = [(a, b) for a, b in runs if b - a >= 140]
     if len(large) != 1:
         return None
     top, bottom = large[0]
-    if len(block) - bottom > 6 or not (36 <= top <= 94 if side == "left" else top <= 10):
+    if len(ink) - bottom > 6 or not (36 <= top <= 94 if side == "left" else top <= 10):
         return None
     columns = np.flatnonzero(ink[top:bottom].mean(axis=0) > .75)
     if not len(columns):
@@ -99,16 +88,59 @@ def photo_box(block, side, screen_size=None):
         return None
     if abs(x - 182 if side == "left" else end - 974) > 13:
         return None
-    if _square_sticker(block[top:bottom, x:end], screen_size):
-        return None
-    patch = block[top:bottom:3, x:end:3].astype(np.int16)
-    if (np.abs(patch - 237).max(axis=2) <= 8).mean() > .09:
-        return None
-    # Plain chat bubbles, illustrations and stickers have large flat areas.
-    changes = np.abs(np.diff(patch, axis=1)).max(axis=2)
-    if patch.std() < 19 or (changes > 6).mean() < .10 or (changes == 0).mean() > .55:
-        return None
     return x, top, end, bottom
+
+
+def _light_photo(tile, patch, changes):
+    """Distinguish pale objects on white from a white text bubble or a flat card."""
+    if (patch.min(axis=2) > 215).mean() < .50 or (changes > 6).mean() < .05:
+        return False
+    # A shaded object has many gradual transitions, even around a small display.
+    if ((changes > 0) & (changes < 13)).mean() < .10:
+        return False
+    # WeChat draws a thin darker outline with rounded corners around photos.
+    # Require both vertical edges and the actual chat background at the corners.
+    for edge in (tile, tile[:, ::-1]):
+        if (edge[10:-10, :3].max(axis=2).min(axis=1) < 230).mean() < .80:
+            return False
+        for corner in (edge[:7, :7], edge[-7:, :7]):
+            if (corner == 237).all(axis=2).sum() < 5:
+                return False
+    return True
+
+
+def photo_box(block, side, screen_size=None):
+    """Only accept an avatar-aligned, complete photo. Ignore cards and bubbles."""
+    # The frame is resized to SIZE independently on each axis. On shorter
+    # handsets a portrait thumbnail is taller at the same normalized width.
+    max_height = 690
+    if isinstance(screen_size, tuple):
+        width, height = screen_size
+        max_height = max(max_height, round(690 * SIZE[1] * width / (SIZE[0] * height)))
+    if side not in ("left", "right") or not 150 <= len(block) <= max_height + 100:
+        return None
+    contrast = np.abs(block[:, 158:996].astype(np.int16) - 237).max(axis=2)
+    # Retain the usual texture test. A white product photo can be close to
+    # the chat background, so recover its full outline with a narrower tolerance.
+    for tolerance in (8, 2):
+        bounds = _photo_bounds(contrast > tolerance, side, max_height)
+        if not bounds:
+            continue
+        x, top, end, bottom = bounds
+        tile = block[top:bottom, x:end]
+        if _square_sticker(tile, screen_size):
+            return None
+        patch = tile[::3, ::3].astype(np.int16)
+        if patch.std() < 19:
+            continue
+        changes = np.abs(np.diff(patch, axis=1)).max(axis=2)
+        if tolerance == 8:
+            if ((np.abs(patch - 237).max(axis=2) <= 8).mean() <= .09
+                    and (changes > 6).mean() >= .10 and (changes == 0).mean() <= .55):
+                return bounds
+        elif _light_photo(tile, patch, changes):
+            return bounds
+    return None
 
 
 def _album(phone):

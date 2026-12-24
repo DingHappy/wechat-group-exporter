@@ -312,6 +312,35 @@ class DayExportTests(unittest.TestCase):
         row, = read_transcript(recent)[1]
         self.assertTrue(row.get("photo"))
 
+    def test_pale_photos_in_previous_screenshots_are_recovered_once(self):
+        from chat_history import exports
+        from test_chat_photos import pale_scene, photo_bytes
+        from work_orders.intake import read_transcript
+
+        self.phone.screen_size = (1080, 1920)
+        first, box = pale_scene()
+        second, _ = pale_scene(narrow=True)
+        first.paste(second.crop((0, 720, CHAT_WIDTH, 1390)), (0, 1440))
+        mark(first, 80, older=True)
+        mark(first, 220)
+        with patch("chat_photos.photo_box", return_value=None):
+            self.assertIn("saved", self.update_day(first, photos=True))
+        old = exports(self.root)[0][0][1]
+        current = first.copy()
+        current.paste("#ededed", (0, CHAT_TOP, CHAT_WIDTH, CHAT_TOP + 140))
+        data = [photo_bytes(image.crop(box)) for image in (first, second)]
+        with patch("chat_photos.download", side_effect=[(raw, "jpg") for raw in data]) as fetch:
+            self.assertIn("saved", self.update_day(current, photos=True))
+            self.assertEqual(fetch.call_count, 2)
+            self.assertIn("duplicate", self.update_day(current, photos=True))
+            self.assertEqual(fetch.call_count, 2)
+        recent = exports(self.root)[0][0][1]
+        self.assertNotEqual(recent, old)
+        self.assertFalse(any(row.get("photo") for row in read_transcript(old)[1]))
+        rows = read_transcript(recent)[1]
+        self.assertEqual([(recent.parent / "图片" / "聊天图片" / row["photo"]).read_bytes()
+                          for row in rows], data)
+
     def test_midnight_during_capture_fails_closed(self):
         self.phone.local_date.side_effect = [DAY, date(2026, 1, 2)]
         self.assertIn("error", self.export())

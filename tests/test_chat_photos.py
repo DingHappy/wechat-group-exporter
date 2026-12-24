@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 from openpyxl import load_workbook
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from batch import Job, run_job
 from capture import add_page, collect
@@ -37,6 +37,28 @@ def photo_bytes(thumb):
     stream = io.BytesIO()
     thumb.save(stream, format="JPEG", quality=93)
     return stream.getvalue()
+
+
+def pale_scene(*, narrow=False, right=False, outline=True, rounded=True):
+    """A synthetic light instrument with a small screen on a white background."""
+    frame = Image.new("RGB", SIZE, "#ededed")
+    start = 720
+    x, y = (540, start) if right else (182, start + 68)
+    avatar = 1007 if right else 34
+    frame.paste("blue", (avatar, start, avatar + 115, start + 115))
+    box = (x, y, x + 434, y + 602)
+    draw = ImageDraw.Draw(frame)
+    draw.rounded_rectangle((x, y, x + 433, y + 601), radius=15 if rounded else 0,
+                           fill="#f6f6f6", outline="#cecece" if outline else None, width=2)
+    # Large patches have almost the same shade as the chat background.
+    half = 68 if narrow else 174
+    for dx in range(-half, half):
+        shade = int(231 + 12 * np.cos(dx / 4.5))
+        draw.line((x + 217 + dx, y + 40, x + 217 + dx, y + 562), fill=(shade,) * 3)
+    draw.rounded_rectangle((x + 162, y + 70, x + 272, y + 201), radius=25,
+                           fill="#a8bfc1", outline="#414448", width=13)
+    draw.text((x + 183, y + 111), "123", fill="black", font_size=35)
+    return frame, box
 
 
 class ChatPhotoTests(unittest.TestCase):
@@ -225,6 +247,23 @@ class ChatPhotoTests(unittest.TestCase):
             partial, _ = scene(start=263)
             self.photos.visit(partial)
             fetch.assert_not_called()
+
+    def test_pale_photos_need_a_rounded_outline_and_a_shaded_subject(self):
+        self.phone.screen_size = (1080, 1920)
+        with patch("chat_photos.download", return_value=None) as fetch:
+            for kw in ({"outline": False}, {"rounded": False}):
+                self.photos.visit(pale_scene(**kw)[0])
+            flat, box = pale_scene()
+            x, y, r, b = box
+            flat.paste("white", (x + 15, y + 15, r - 15, b - 15))
+            for line in range(y + 35, b - 50, 60):
+                ImageDraw.Draw(flat).text((x + 30, line), "123456789", fill="black", font_size=32)
+            self.photos.visit(flat)
+            fetch.assert_not_called()
+            frame, box = pale_scene(narrow=True, right=True)
+            self.photos.visit(frame)
+            fetch.assert_called_once()
+            self.assertEqual(fetch.call_args.args[1], box)
 
     def test_changed_thumbnail_does_not_tap(self):
         self.phone.frame.return_value = scene(seed=12)[0]
