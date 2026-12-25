@@ -986,7 +986,8 @@ class BatchPage(QDialog):
                 self.reprocess_button(line, i)
             btn(line, "补录测量", self.measure, "link")
             if not self.embedded:
-                btn(line, f"体温提醒 ≥ {alerts.temperature_limit():.1f} ℃", self.change_reminder, "link")
+                btn(line, "血压与体温提醒", self.change_reminder, "link").setToolTip(
+                    f"{alerts.PRESSURE_RULE}，体温 ≥ {alerts.temperature_limit():.1f} ℃")
             if g.screenshot_only:
                 label(out, self.missing_photo_tip(g.screenshot_only), 13, ORANGE, wrap=True)
             for j, item in enumerate(g.items):

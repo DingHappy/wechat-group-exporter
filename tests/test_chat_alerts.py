@@ -7,7 +7,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-from PySide6.QtWidgets import QApplication, QDoubleSpinBox, QPushButton
+from PySide6.QtWidgets import QApplication, QDoubleSpinBox, QLabel, QPushButton
 from PySide6.QtCore import QTimer
 
 import api_key
@@ -101,6 +101,71 @@ class ChatAlertsTest(TestCase):
         r.save_vital(None, 1, reading(temperature=38.1))
         self.assertIn("手动记录体温 38.1", alerts.find(r.data)[0].line)
         self.assertTrue((self.root/"alerts.ini").exists())
+
+    def test_pressure_thresholds_are_inclusive_independent_and_not_heart_rate(self):
+        r = self.review([("08:00", "血压139/89，心率140"), ("08:01", "血压 140/89"),
+                         ("08:02", "高压139，低压90"), ("08:03", "血压１４０／９０"),
+                         ("08:04", "血压 170/100，复测血压 138/85")])
+        flags = alerts.find(r.data)
+        self.assertEqual([a.source for a in flags], [2, 3, 4, 5])
+        self.assertEqual(flags[0].line, "08:01　血压提醒　血压 140/89（高压≥140）")
+        self.assertIn("高压139，低压90（低压≥90）", flags[1].line)
+        self.assertIn("高压≥140、低压≥90", flags[2].line)
+        self.assertIn("170/100", flags[3].line)
+        self.assertEqual(fb.alert_count(r), 0)
+        self.assertEqual(alerts.find(Review.load(r.file).data), flags)
+
+    def test_pressure_chat_only_and_model_cannot_bypass_numeric_threshold(self):
+        texts = ["今天高压140", "低压 90 mmHg", "高压139", "舒张压89", "心率140",
+                 "140是高血压吗？", "如果高压达到140", "低压90吗？", "目标高压140",
+                 "血压139/89", "血压140/90吗？", "不是高压140", "血压正常\n引用或附加内容 高压150",
+                 "今天收到\n引用或附加内容 血压150/100", "不是血压 142/91"]
+        hints = [dict(source_id=i, category="血压心率反馈", quote=texts[i-1])
+                 for i in (3, 4, 10)]
+        r = self.review([(f"09:{i:02d}", text) for i, text in enumerate(texts)],
+                        answer={"summary": "测试", "orders": [], "alerts": hints})
+        self.assertEqual([a.source for a in alerts.find(r.data)], [1, 2])
+        self.assertFalse(any(v["source_id"] <= 4 for v in r.data["vital_signs"]))
+
+    def test_pressure_photo_manual_and_edited_readings_keep_day_and_customer(self):
+        r = self.review([("08:01", "[图片]"), ("09:15", "复测")],
+                        items=[draft(1, reading(140, 75, 37.5), "图片")])
+        pressure, temp = alerts.find(r.data)
+        self.assertEqual(pressure.text, "图片记录血压 140/75 mmHg（高压≥140）")
+        self.assertEqual(temp.kind, "体温提醒")
+        r.review_alert(pressure.key)
+        r.save_vital(0, 1, reading(137, 80))
+        self.assertFalse(alerts.find(r.data))
+        self.assertEqual(fb.alert_count(r), 0)
+        r.save_vital(None, 2, dict(reading(136, 90), lead_id=99,
+                                  measured_at="2026-04-01T01:10:00+00:00"))
+        flag, = alerts.find(r.data)
+        self.assertEqual(flag.line, "09:10　血压提醒　手动记录血压 136/90 mmHg（低压≥90）")
+        self.assertEqual((flag.measured_day, flag.lead), ("2026-04-01", 99))
+        self.assertFalse(flag.confirmed(r.data))
+        self.assertEqual(len(self.confirm(r)), 1)
+        for day in (replace(self.day, date="2026-04-02"), replace(self.day, lead=42)):
+            self.assertTrue(all(e.blocked for e in fb.entries(r, day)))
+
+    def test_merged_photo_text_pressure_alert_is_once_in_daily_note(self):
+        r = self.review([("09:30", "[图片]"), ("09:31", "高压140，低压90，心率75")])
+        data = r.data
+        data["messages"][0]["photo_sha256"] = "a" * 64
+        data["vital_signs"] = photo_review.merge_vital_evidence(
+            data["messages"], [draft(1, reading(140, 90, heart_rate=75), "图片"),
+                               *data["vital_signs"]])
+        flag, = alerts.find(data)
+        self.assertEqual(flag.source, 1)
+        self.assertIn("图文合并记录血压 140/90", flag.line)
+        r = self.review([("10:15", "胃口不好"), ("09:30", "血压140/90"),
+                         ("11:20", "血压135/90")])
+        group, = fb.plan(r, self.day, self.confirm(r))
+        note = group.change.note
+        self.assertEqual(note.count("血压提醒"), 2)
+        self.assertLess(note.index("09:30"), note.index("10:15"))
+        self.assertLess(note.index("10:15"), note.index("11:20"))
+        rec = api.Record(7, 23, "示例", 1, note, (), alerts.day_key(self.day))
+        self.assertTrue(all(e.blocked for e in fb.entries(r, replace(self.day, records=(rec,)))))
 
     def test_grounded_paid_hints_ignore_invented_quotes_and_negative_context(self):
         hints = [{"source_id": 1, "category": "食欲下降", "quote": "筷子都没动"},
@@ -236,10 +301,13 @@ class ChatAlertsTest(TestCase):
         self.assertNotIn(alerts.HEADER, dialog.cards[0].body.text())
 
     def test_edit_reminder_setting_in_dialog(self):
+        labels = []
         def change():
             dlg = self.app.activeModalWidget()
+            labels.extend(v.text() for v in dlg.findChildren(QLabel))
             dlg.findChild(QDoubleSpinBox).setValue(37.7)
             next(b for b in dlg.findChildren(QPushButton) if b.text()=="保存到本机").click()
         QTimer.singleShot(0, change)
         self.assertTrue(evidence_ui.reminder_settings(None))
+        self.assertIn("高压 ≥ 140 或低压 ≥ 90 mmHg", labels)
         self.assertEqual(alerts.temperature_limit(), 37.7)

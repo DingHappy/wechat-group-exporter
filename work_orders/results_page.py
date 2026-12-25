@@ -143,8 +143,8 @@ class ResultsPage(BatchPage):
         bar.addStretch()
         ids = self.visible_ids()
         if any(self.groups[i].review for i in ids):
-            btn(bar, f"体温提醒 ≥ {alerts.temperature_limit():.1f} ℃",
-                self.change_reminder, "link").setToolTip("修改本机所有群的体温提醒值")
+            btn(bar, "血压与体温提醒", self.change_reminder, "link").setToolTip(
+                f"{alerts.PRESSURE_RULE}，体温 ≥ {alerts.temperature_limit():.1f} ℃")
         rows = sum(len(self.groups[i].rows) for i in ids)
         photos = sum(self.groups[i].photos for i in ids)
         prefix = "筛选出 " if len(ids) != len(self.groups) else ""

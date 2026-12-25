@@ -8,6 +8,16 @@ import unicodedata
 from chat_time import parse_clock
 from day_filter import message_day
 from work_orders.health_sync import instant
+from work_orders.vitals import PRESSURE, evidence_ids, valid_pressure
+
+
+SYSTOLIC_LIMIT = 140
+DIASTOLIC_LIMIT = 90
+PRESSURE_RULE = f"高压 ≥ {SYSTOLIC_LIMIT} 或低压 ≥ {DIASTOLIC_LIMIT} mmHg"
+SINGLE_PRESSURE = re.compile(
+    r"(收缩压|高压|舒张压|低压)(?:为|是|测得|测到|达到|到了|升到|升至)?[:=]?(\d{2,3})"
+    r"(?:mmhg|毫米汞柱)?了?$", re.I)
+PRESSURE_CONTEXT = re.compile(r"目标|参考|阈值|正常范围|标准|示例|举例|假设|如果|不超过|测试用|更正|误报")
 
 
 _PATTERNS = {
@@ -106,7 +116,10 @@ def model_hints(answer, rows):
             if (re.search(r"不再|并非|已经恢复|并没有|没出现|没发生|不是|否认|已好转", compact)
                     or piece.startswith(("没有", "没发烧", "无不适", "未出现", "并不"))):
                 continue
-            # A model cannot bypass the local temperature setting with a numeric-only hint.
+            # Numeric readings are checked locally, including after manual corrections.
+            if ((PRESSURE.search(compact) or SINGLE_PRESSURE.search(compact))
+                    and not any(rule.search(compact) for rule in RULES.values())):
+                continue
             if (re.search(r"体温|测温|额温|腋温|℃|°C", compact) and re.search(r"\d{2}", compact)
                     and not RULES["体温变化"].search(compact)):
                 continue
@@ -169,6 +182,66 @@ def _clock(label):
         return "时间未显示"
 
 
+def _pressure_reason(high, low):
+    hits = []
+    if high is not None and high >= SYSTOLIC_LIMIT:
+        hits.append(f"高压≥{SYSTOLIC_LIMIT}")
+    if low is not None and low >= DIASTOLIC_LIMIT:
+        hits.append(f"低压≥{DIASTOLIC_LIMIT}")
+    return "、".join(hits)
+
+
+def _single_pressure(text):
+    """An explicit single value is chat evidence only. Never invent a paired reading."""
+    if "压" not in text or PRESSURE_CONTEXT.search(text) or SKIP.search(text):
+        return
+    if PRESSURE.search(unicodedata.normalize("NFKC", text)):
+        return
+    parts = []
+    for piece, compact in _clauses(text):
+        match = SINGLE_PRESSURE.search(compact)
+        if not match or not _positive(compact, match):
+            continue
+        value = int(match[2])
+        high = match[1] in ("收缩压", "高压")
+        reason = _pressure_reason(value if high else None, None if high else value)
+        if reason:
+            parts.append(f"{piece}（{reason}）")
+    return "，".join(parts)
+
+
+def _pressure_description(v, text):
+    """Quote exactly the matching reading, even if a message also contains a recheck."""
+    high, low = v.get("systolic_mmhg"), v.get("diastolic_mmhg")
+    if not valid_pressure(high, low):
+        return
+    reason = _pressure_reason(high, low)
+    if not reason:
+        return
+    origin = "图文合并" if v.get("text_source_id") else v["origin"]
+    if origin == "文字" and not v.get("edited_at"):
+        body = text.split("引用或附加内容", 1)[0]
+        for line in re.split(r"[;；。]", body):
+            if PRESSURE_CONTEXT.search(line) or SKIP.search(line) or RESOLVED.search(line):
+                continue
+            normalized = unicodedata.normalize("NFKC", line)
+            for match in PRESSURE.finditer(normalized):
+                if [int(n) for n in match.groups() if n] != [high, low]:
+                    continue
+                if NEGATED.search(normalized[:match.start()].rstrip()):
+                    continue
+                raw = line[match.start():match.end()] if len(line) == len(normalized) else match[0]
+                return f"{' '.join(raw.splitlines())}（{reason}）"
+        # Older drafts may have a verified pair in a format the current
+        # parser doesn't recognise. Never quote unrelated text instead.
+        if (PRESSURE.search(unicodedata.normalize("NFKC", text))
+                or PRESSURE_CONTEXT.search(text) or SKIP.search(text) or RESOLVED.search(text)):
+            return
+    elif origin == "文字":
+        origin = "修订"
+    return f"{origin}记录血压 {high}/{low} mmHg（{reason}）"
+
+
 @dataclass(frozen=True)
 class Alert:
     source: int
@@ -204,10 +277,11 @@ def find(data):
         hints.setdefault(record["source_id"], []).append(record)
     limit = temperature_limit()
     values = {}
+    paired_sources = set()
     for v in data.get("vital_signs", ()):
-        temp = v.get("temperature_c")
-        if temp is not None and temp >= limit:
-            values.setdefault(v["source_id"], []).append(v)
+        if valid_pressure(v.get("systolic_mmhg"), v.get("diastolic_mmhg")):
+            paired_sources.update(evidence_ids(v))
+        values.setdefault(v["source_id"], []).append(v)
     observations = []
     for msg in messages:
         mid, text = msg["id"], msg["text"]
@@ -220,13 +294,25 @@ def find(data):
                 quotes.append(hint["quote"])
         # Numeric readings retain the original measurement, not a clinical interpretation.
         numeric = []
+        if mid not in paired_sources and (single := _single_pressure(text)):
+            numeric.append(Alert(mid, "血压提醒", single, clock, "原话"))
         for v in values.get(mid, ()):
+            pressure = _pressure_description(v, text)
+            temp = v.get("temperature_c")
+            warm = temp is not None and temp >= limit
+            if not pressure and not warm:
+                continue
             when, measured_day = clock, ""
             if v.get("measured_at"):
                 at = instant(v["measured_at"])
                 when, measured_day = at[11:16], at[:10]
             origin = v["origin"]
             if origin == "文字" and not list(_clauses(text)):
+                continue
+            if pressure:
+                numeric.append(Alert(mid, "血压提醒", pressure, when, origin,
+                                     v.get("lead_id"), measured_day))
+            if not warm:
                 continue
             desc = f"{origin}记录体温 {v['temperature_c']:.1f} ℃"
             if origin == "文字":

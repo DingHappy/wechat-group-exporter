@@ -700,9 +700,9 @@ class OrderDialog(QWidget):
         done = sum(a.confirmed(data) for a in flagged)
         line.addWidget(label(f"已确认 {done} / {len(flagged)}", "small"))
         line.addStretch()
-        line.addWidget(button(f"体温提醒 ≥ {alerts.temperature_limit():.1f} ℃",
-                              self.adjust_reminder, "link"))
-        box.addWidget(label("请逐项对照原话或照片。已确认的异常按时间汇总为一条独立跟进，"
+        line.addWidget(button("血压与体温提醒", self.adjust_reminder, "link"))
+        box.addWidget(label(f"{alerts.PRESSURE_RULE}，体温 ≥ {alerts.temperature_limit():.1f} ℃ 时提醒核对。\n"
+                            "请逐项对照原话或照片。已确认的异常按时间汇总为一条独立跟进，"
                             "不会重复上传照片或写入血压表。", "tip", True))
         if not flagged:
             box.addWidget(label("这份聊天中没有捕捉到需核对的异常。", "body", True))

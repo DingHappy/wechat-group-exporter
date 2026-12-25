@@ -19,13 +19,17 @@ from work_orders.vitals import validate_reading
 
 def reminder_settings(parent):
     dialog = QDialog(parent)
-    dialog.setWindowTitle("体温提醒设置")
+    dialog.setWindowTitle("血压与体温提醒")
     dialog.setMinimumWidth(375)
     dialog.setStyleSheet("QDialog {background:#F3F7F7} QDoubleSpinBox {background:white;"
                           "color:#173B3B;padding:7px;border:1px solid #BBD4D0;border-radius:6px}")
     box = QVBoxLayout(dialog)
     box.setContentsMargins(18, 18, 18, 16)
     box.setSpacing(12)
+    box.addWidget(label("血压提醒", "section"))
+    box.addWidget(label(alerts.PRESSURE_RULE, "body"))
+    box.addWidget(label("任一项达到就提醒，两项同时达到只提醒一次。", "small", True))
+    divider(box)
     box.addWidget(label("体温达到以下数值时，提示核对", "section"))
     value = QDoubleSpinBox()
     value.setAccessibleName("体温提醒值")
@@ -35,7 +39,7 @@ def reminder_settings(parent):
     value.setSingleStep(0.1)
     value.setValue(alerts.temperature_limit())
     box.addWidget(value)
-    box.addWidget(label("应用于本机所有群。只影响数值提醒，群聊里明确提到的发热或升温仍会列出。"
+    box.addWidget(label("体温设置应用于本机所有群。群里明确提到的发热或升温仍会列出。"
                         "提醒供人工核对，不能用来诊断。", "tip", True))
     issue = label("", "bad", True)
     issue.hide()
@@ -51,7 +55,7 @@ def reminder_settings(parent):
         dialog.accept()
 
     line = row(box)
-    line.addWidget(button("恢复默认", lambda: value.setValue(alerts.DEFAULT_LIMIT), "link"))
+    line.addWidget(button("恢复默认值", lambda: value.setValue(alerts.DEFAULT_LIMIT), "link"))
     line.addStretch()
     line.addWidget(button("取消", dialog.reject))
     line.addWidget(button("保存到本机", save, "action"))
