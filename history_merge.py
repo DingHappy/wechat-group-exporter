@@ -125,7 +125,7 @@ def _missing_photo(row, screen_size):
     from report import message_spans
 
     with Image.open(row.screen) as image:
-        if image.width != CHAT_BOX[2] or image.height > 1100:
+        if image.width != CHAT_BOX[2] or image.height > CHAT_BOX[3] - CHAT_BOX[1]:
             return False
         pixels = np.asarray(image.convert("RGB"))
     return any(photo_box(pixels[a:b], side, screen_size) for a, b, side in message_spans(pixels))

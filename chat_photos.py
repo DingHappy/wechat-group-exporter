@@ -18,6 +18,9 @@ STICKER_VIEWER = "com.tencent.mm.plugin.lite.ui.WxaLiteAppLiteUI"
 ALBUMS = ("/sdcard/Pictures/WeiXin", "/sdcard/DCIM/WeiXin", "/sdcard/tencent/MicroMsg/WeiXin",
           "/sdcard/Pictures/WeChat", "/sdcard/Download/WeiXin")
 FORMATS = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}
+# The strip between the two avatar columns in the normalised chat layout.
+MEDIA_LEFT, MEDIA_RIGHT = 158, 996
+CHAT_HEIGHT = CHAT_BOX[3] - CHAT_BOX[1]
 
 
 def _sample(image):
@@ -49,14 +52,24 @@ def _square_sticker(pixels, screen_size):
     return rounded < 2
 
 
-def needs_extra_overlap(chat, screen_size):
-    """Leave room to reveal cut-off photos and to align around animated stickers."""
+def photo_swipe_limit(chat, screen_size):
+    """Keep the lower edge of a cut thumbnail above the composer on the next page."""
     height = len(chat)
-    area = chat[:height * 2 // 3, 158:996]
-    ink = np.abs(area.astype(np.int16) - 237).max(axis=2) > 8
-    for top, bottom in _runs(ink.sum(axis=1) > 130, 4):
+    area = chat[:, MEDIA_LEFT:MEDIA_RIGHT]
+    # Sample across the whole viewport, including pale photos on near-white
+    # backgrounds. A tile spanning both edges cannot fit yet, so keep moving.
+    stride = 4
+    sample = np.abs(area[:, ::stride].astype(np.int16) - 237).max(axis=2)
+    runs = _runs((sample > 2).sum(axis=1) * stride > 96, 4)
+    if runs and runs[0][0] <= 10 and height // 3 <= runs[0][1] < height:
+        room = height - runs[0][1]
+        # Use the same 1.4 travel allowance as the post-swipe alignment check.
+        # Leave a small margin and keep making progress on oversized images.
+        return min(round(height * .35), max(100, int((room - 12) / 1.4)))
+    ink = sample[:height * 2 // 3] > 8
+    for top, bottom in _runs(ink.sum(axis=1) * stride > 130, 4):
         if top <= 10 and bottom >= height // 3:
-            return True
+            return round(height * .35)
         if bottom - top < 140 or top >= height // 2:
             continue
         columns = np.flatnonzero(ink[top:bottom].mean(axis=0) > .75)
@@ -64,17 +77,19 @@ def needs_extra_overlap(chat, screen_size):
             # A sticker can shrink or lose its corners between animation
             # frames. Be conservative about scrolling, not about discarding
             # photos: only photo_box uses the stricter sticker test.
-            width = int(columns[-1] - columns[0]) + 1
+            width = (int(columns[-1] - columns[0]) + 1) * stride
             w = width * screen_size[0] / SIZE[0]
             h = (bottom - top) * screen_size[1] / SIZE[1]
             if width <= SIZE[0] / 3 and abs(w - h) <= .18 * max(w, h):
-                return True
-    return False
+                return round(height * .35)
+    return round(height * .45)
 
 
-def _photo_bounds(ink, side, max_height):
-    runs = _runs(ink.sum(axis=1) > 130, 4)
-    large = [(a, b) for a, b in runs if b - a >= 140]
+def _photo_bounds(ink, side):
+    # Ignore captions and icons. The surrounding message and the avatar
+    # columns bound the thumbnail, regardless of the phone's aspect ratio.
+    runs = _runs(ink.sum(axis=1) > 96, 4)
+    large = [(a, b) for a, b in runs if b - a >= 100]
     if len(large) != 1:
         return None
     top, bottom = large[0]
@@ -83,12 +98,30 @@ def _photo_bounds(ink, side, max_height):
     columns = np.flatnonzero(ink[top:bottom].mean(axis=0) > .75)
     if not len(columns):
         return None
-    x, end = int(columns[0]) + 158, int(columns[-1]) + 159
-    if not 145 <= end - x <= 560 or not 315 <= max(end - x, bottom - top) <= max_height:
+    x, end = int(columns[0]) + MEDIA_LEFT, int(columns[-1]) + MEDIA_LEFT + 1
+    if x <= MEDIA_LEFT or end >= MEDIA_RIGHT or end - x < 100:
         return None
     if abs(x - 182 if side == "left" else end - 974) > 13:
         return None
     return x, top, end, bottom
+
+
+def _rounded_photo(tile):
+    for edge in (tile, tile[:, ::-1]):
+        for corner in (edge[:7, :7], edge[-7:, :7]):
+            if (corner == 237).all(axis=2).sum() < 5:
+                return False
+    return True
+
+
+def _ordinary_thumbnail(tile, screen_size):
+    """Legacy fallback only for photos whose rounded corners were lost in scaling."""
+    h, w = tile.shape[:2]
+    # Compare in units of screen width on devices with a shorter display.
+    if isinstance(screen_size, tuple):
+        h *= min(1, screen_size[1] * SIZE[0] / (screen_size[0] * SIZE[1]))
+    return (145 <= w <= (MEDIA_RIGHT - MEDIA_LEFT) * 2 / 3 and h >= 140
+            and 315 <= max(w, h) <= SIZE[0] * .6)
 
 
 def _light_photo(tile, patch, changes):
@@ -103,33 +136,29 @@ def _light_photo(tile, patch, changes):
     for edge in (tile, tile[:, ::-1]):
         if (edge[10:-10, :3].max(axis=2).min(axis=1) < 230).mean() < .80:
             return False
-        for corner in (edge[:7, :7], edge[-7:, :7]):
-            if (corner == 237).all(axis=2).sum() < 5:
-                return False
-    return True
+    return _rounded_photo(tile)
 
 
 def photo_box(block, side, screen_size=None):
     """Only accept an avatar-aligned, complete photo. Ignore cards and bubbles."""
-    # The frame is resized to SIZE independently on each axis. On shorter
-    # handsets a portrait thumbnail is taller at the same normalized width.
-    max_height = 690
-    if isinstance(screen_size, tuple):
-        width, height = screen_size
-        max_height = max(max_height, round(690 * SIZE[1] * width / (SIZE[0] * height)))
-    if side not in ("left", "right") or not 150 <= len(block) <= max_height + 100:
+    if side not in ("left", "right") or not 100 <= len(block) <= CHAT_HEIGHT:
         return None
-    contrast = np.abs(block[:, 158:996].astype(np.int16) - 237).max(axis=2)
+    contrast = np.abs(block[:, MEDIA_LEFT:MEDIA_RIGHT].astype(np.int16) - 237).max(axis=2)
     # Retain the usual texture test. A white product photo can be close to
     # the chat background, so recover its full outline with a narrower tolerance.
     for tolerance in (8, 2):
-        bounds = _photo_bounds(contrast > tolerance, side, max_height)
+        bounds = _photo_bounds(contrast > tolerance, side)
         if not bounds:
             continue
         x, top, end, bottom = bounds
         tile = block[top:bottom, x:end]
         if _square_sticker(tile, screen_size):
             return None
+        # Keep accepting ordinary thumbnails whose corners were lost in
+        # resampling. For other shapes require all four WeChat corners so
+        # expanding the search doesn't turn rectangular cards into tap targets.
+        if not _rounded_photo(tile) and not _ordinary_thumbnail(tile, screen_size):
+            continue
         patch = tile[::3, ::3].astype(np.int16)
         if patch.std() < 19:
             continue

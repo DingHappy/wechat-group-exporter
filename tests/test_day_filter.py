@@ -312,6 +312,36 @@ class DayExportTests(unittest.TestCase):
         row, = read_transcript(recent)[1]
         self.assertTrue(row.get("photo"))
 
+    def test_half_width_photo_backfills_even_with_no_new_messages(self):
+        self.check_resized_photo_backfill(579, 488)
+
+    def test_tall_photo_backfills_even_with_no_new_messages(self):
+        self.check_resized_photo_backfill(450, 1320)
+
+    def check_resized_photo_backfill(self, width, height):
+        from chat_history import exports
+        from test_chat_photos import resized_scene, photo_bytes
+        from work_orders.intake import read_transcript
+
+        self.phone.screen_size = (1080, 1920)
+        image, box = resized_scene(width, height)
+        mark(image, 80, older=True)
+        mark(image, 220)
+        with patch("chat_photos.photo_box", return_value=None):
+            self.assertIn("saved", self.update_day(image, photos=True))
+        before = exports(self.root)[0][0][1]
+        image.paste("#ededed", (0, CHAT_TOP, CHAT_WIDTH, CHAT_TOP + 140))
+        data = photo_bytes(image.crop(box))
+        with patch("chat_photos.download", return_value=(data, "jpg")) as fetch:
+            self.assertIn("saved", self.update_day(image, photos=True))
+            self.assertIn("duplicate", self.update_day(image, photos=True))
+            fetch.assert_called_once()
+        after = exports(self.root)[0][0][1]
+        self.assertNotEqual(before, after)
+        self.assertFalse(read_transcript(before)[1][0].get("photo"))
+        row, = read_transcript(after)[1]
+        self.assertEqual((after.parent / "图片" / "聊天图片" / row["photo"]).read_bytes(), data)
+
     def test_pale_photos_in_previous_screenshots_are_recovered_once(self):
         from chat_history import exports
         from test_chat_photos import pale_scene, photo_bytes

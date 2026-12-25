@@ -175,6 +175,16 @@ class HistoryPacingTests(unittest.TestCase):
                 media.paste("blue", box)
                 self.assertEqual(capture._fast_gesture(media, size), (645, 500))
 
+    def test_fast_gesture_preserves_the_bottom_of_tall_and_pale_photos(self):
+        for color in ("blue", "#f2f2f2"):
+            picture = Image.new("RGB", (1156, 2510), "#ededed")
+            picture.info.update(rescaled=True, composer_top=2141)
+            picture.paste(color, (182, 238, 616, 1810))
+            amount, duration = capture._fast_gesture(picture, (1080, 1920))
+            self.assertEqual(duration, 500)
+            self.assertGreater(amount, capture.CHAT_TOP - 238)
+            self.assertLess(1810 + amount * 1.4, 2141)
+
     def test_slow_transfer_does_not_add_another_full_wait(self):
         with patch("capture.time.monotonic", side_effect=[5.0, 6.8]):
             self.collect([555, None, 565], limit=3)

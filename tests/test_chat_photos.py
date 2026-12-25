@@ -39,6 +39,21 @@ def photo_bytes(thumb):
     return stream.getvalue()
 
 
+def resized_scene(width=579, height=488, *, right=False, rounded=True, start=720):
+    """A WeChat thumbnail after normalising the phone screen."""
+    frame, _ = scene("right" if right else "left", start=start)
+    frame.paste("#ededed", (158, start, 996, start + 500))
+    x, y = (974 - width, start) if right else (182, start + 68)
+    size = (width, height)
+    noise = np.random.default_rng(45).integers(0, 240, (92, 120, 3), dtype=np.uint8)
+    tile = Image.fromarray(noise).resize(size)
+    mask = Image.new("L", size)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, width - 1, height - 1), radius=15 if rounded else 0,
+                                          fill=255)
+    frame.paste(tile, (x, y), mask)
+    return frame, (x, y, x + width, y + height)
+
+
 def pale_scene(*, narrow=False, right=False, outline=True, rounded=True):
     """A synthetic light instrument with a small screen on a white background."""
     frame = Image.new("RGB", SIZE, "#ededed")
@@ -247,6 +262,53 @@ class ChatPhotoTests(unittest.TestCase):
             partial, _ = scene(start=263)
             self.photos.visit(partial)
             fetch.assert_not_called()
+
+    def test_complete_rounded_photos_fit_the_chat_not_a_fixed_thumbnail_size(self):
+        cases = [(578, 488), (579, 471), (645, 512), (764, 128), (128, 685),
+                 (395, 1000), (461, 1370)]
+        for index, (w, h) in enumerate(cases):
+            with (self.subTest(width=w, height=h),
+                  patch("chat_photos.download", return_value=None) as fetch):
+                self.phone.screen_size = [(1080, 1920), (720, 1600), (1440, 3200)][index % 3]
+                screen, box = resized_scene(w, h, right=bool(index % 2))
+                photos = PhotoCollector(self.phone, self.root, self.notify)
+                photos.visit(screen)
+                fetch.assert_called_once()
+                self.assertEqual(fetch.call_args.args[1], box)
+
+    def test_rectangular_cards_and_clipped_photos_are_not_tapped(self):
+        self.phone.screen_size = (1080, 1920)
+        with patch("chat_photos.download", return_value=None) as fetch:
+            for w, h in [(579, 488), (645, 512), (461, 1370), (128, 685)]:
+                self.photos.visit(resized_scene(w, h, rounded=False)[0])
+            self.photos.visit(resized_scene(840, 488)[0])
+            self.photos.visit(resized_scene(461, 1550)[0])
+            cut, _ = resized_scene(461, 1370)
+            cut.info["composer_top"] = 2100
+            self.photos.visit(cut)
+            fetch.assert_not_called()
+
+    def test_first_swipe_reveals_cut_photo_without_pushing_it_under_composer(self):
+        self.phone.screen_size = (1080, 1920)
+        first, _ = resized_scene(440, 1600, start=125)
+        first.info["composer_top"] = 2141
+        expected = []
+
+        def swipe(phone, stop, step, *args):
+            self.assertLess(step, 555)
+            shift = round(step * 1.3)
+            full, box = resized_scene(440, 1600, start=125 + shift)
+            full.info["composer_top"] = 2141
+            expected.append(box)
+            return full
+
+        with (patch("capture.latest", return_value=first), patch("capture.slide", side_effect=swipe),
+              patch("capture.offset", side_effect=lambda *args: expected[0][1] - 193),
+              patch("chat_photos.download", return_value=None) as fetch):
+            collect(self.phone, "测试群", 2, self.root, [], threading.Event(), self.notify,
+                    photos=self.photos)
+            fetch.assert_called_once()
+            self.assertEqual(fetch.call_args.args[1], expected[0])
 
     def test_pale_photos_need_a_rounded_outline_and_a_shaded_subject(self):
         self.phone.screen_size = (1080, 1920)

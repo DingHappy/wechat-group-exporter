@@ -268,24 +268,26 @@ def add_page(image, shift, folder, pages):
 
 def _fast_gesture(picture, screen_size):
     """Allow for inertia, leaving extra overlap near tall photos and stickers."""
-    from chat_photos import needs_extra_overlap
+    from chat_photos import photo_swipe_limit
 
     if not isinstance(screen_size, tuple):
         return HISTORY_STEP, HISTORY_DURATION_MS
     height = picture.info.get("composer_top", CHAT_BOTTOM) - CHAT_TOP
-    careful = needs_extra_overlap(pixels(picture)[:height], screen_size)
-    # On a 500 ms swipe the list can travel another 15–25% after release.
-    return round(height * (0.35 if careful else 0.45)), HISTORY_FAST_DURATION_MS
+    chat = pixels(picture)[:height]
+    limit = photo_swipe_limit(chat, screen_size) if len(chat) else round(height * .45)
+    return limit, HISTORY_FAST_DURATION_MS
 
 
 def _advance(phone, stop, current, step, fast, tell):
+    amount, duration = _fast_gesture(current, getattr(phone, "screen_size", None))
     if not fast:
+        # The very first page may already cut through a portrait photo.
+        step = min(step, amount)
         picture = slide(phone, stop, step, HISTORY_DURATION_MS, HISTORY_SETTLE_SECONDS)
         shift = offset(picture, current)
         regular = shift is not None and step // 2 <= shift <= step * 1.4
         return picture, shift, step == HISTORY_STEP and regular
 
-    amount, duration = _fast_gesture(current, getattr(phone, "screen_size", None))
     _swipe(phone, stop, amount, duration)
     settled_at = time.monotonic() + HISTORY_SETTLE_SECONDS
     picture = _after_wait(phone, stop, HISTORY_FAST_SECONDS)
