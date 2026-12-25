@@ -205,6 +205,11 @@ def main():
             assert "心率 75" in measurement.note
             assert measurement.vital.payload(1, 2)["heart_rate_bpm"] == 75
             assert "新增血压表记录 1 条" in preview.status.text()
+            assert "新建跟进 1 条" in preview.status.text()
+            assert "心率 75" in preview.cards[0].body.text()
+            preview.cards[1].target.setCurrentIndex(1)
+            assert "新建跟进 2 条" in preview.status.text()
+            assert "心率 75" not in preview.cards[0].body.text()
             preview.reject()
             dialog.reject()
             again = OrderDialog(None, path)
@@ -216,6 +221,18 @@ def main():
             # Exercise time-based de-duplication in the installed bundle without any network.
             from work_orders import followup_batch
             from work_orders.review_store import Review
+            from work_orders import alerts
+            chat = intake.normalize([dict(text=text, sender="示例", time=t) for t, text in (
+                ("下午2:05", "胃口不好"), ("上午8:15", "昨晚睡不好"), ("下午3:01", "没有发热"),
+            )])
+            record = Review.create(path / "alerts", intake.local_preview("示例群", chat))
+            for item in alerts.find(record.data):
+                record.review_alert(item.key)
+            day = Day("示例群", "2025-01-01", 1, 2, "示例", ())
+            choices = [followup_batch.Selection(e, ()) for e in followup_batch.entries(record, day)]
+            merged, = followup_batch.plan(record, day, choices)
+            assert merged.change.note == "【群聊异常跟进】\n08:15　睡眠问题　昨晚睡不好\n14:05　食欲下降　胃口不好"
+            assert not merged.change.photos and not followup_batch.pending(choices)
             menu = "1月1日\n青菜\n主食：米饭\n辅食：玉米"
             rows = intake.normalize([dict(text=menu, sender="示例", time=t)
                                      for t in ("上午9:15", "下午5:35")])

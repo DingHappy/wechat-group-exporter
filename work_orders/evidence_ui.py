@@ -7,12 +7,55 @@ from functools import partial
 from PIL import Image, ImageOps
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon, QImage, QImageReader, QPixmap
-from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QFormLayout, QLineEdit, QVBoxLayout
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout,
+                               QLineEdit, QVBoxLayout)
 
+from work_orders import alerts
 from work_orders.photo_review import image_bytes
 from work_orders.review_store import CONFIRMED
 from work_orders.review_widgets import HistoryBox, ScrollList, button, divider, frame, label, row
 from work_orders.vitals import validate_reading
+
+
+def reminder_settings(parent):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("体温提醒设置")
+    dialog.setMinimumWidth(375)
+    dialog.setStyleSheet("QDialog {background:#F3F7F7} QDoubleSpinBox {background:white;"
+                          "color:#173B3B;padding:7px;border:1px solid #BBD4D0;border-radius:6px}")
+    box = QVBoxLayout(dialog)
+    box.setContentsMargins(18, 18, 18, 16)
+    box.setSpacing(12)
+    box.addWidget(label("体温达到以下数值时，提示核对", "section"))
+    value = QDoubleSpinBox()
+    value.setAccessibleName("体温提醒值")
+    value.setRange(30, 45)
+    value.setDecimals(1)
+    value.setSuffix(" ℃")
+    value.setSingleStep(0.1)
+    value.setValue(alerts.temperature_limit())
+    box.addWidget(value)
+    box.addWidget(label("应用于本机所有群。只影响数值提醒，群聊里明确提到的发热或升温仍会列出。"
+                        "提醒供人工核对，不能用来诊断。", "tip", True))
+    issue = label("", "bad", True)
+    issue.hide()
+    box.addWidget(issue)
+
+    def save():
+        try:
+            alerts.set_limit(value.value())
+        except (ValueError, OSError):
+            issue.setText("未能保存设置，请检查本机配置目录。")
+            issue.show()
+            return
+        dialog.accept()
+
+    line = row(box)
+    line.addWidget(button("恢复默认", lambda: value.setValue(alerts.DEFAULT_LIMIT), "link"))
+    line.addStretch()
+    line.addWidget(button("取消", dialog.reject))
+    line.addWidget(button("保存到本机", save, "action"))
+    return dialog.exec() == QDialog.Accepted
 
 
 def _image(path, width, height):

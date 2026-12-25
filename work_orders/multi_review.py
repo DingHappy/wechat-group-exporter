@@ -12,7 +12,7 @@ import openpyxl
 from PIL import Image
 
 from chat_history import exports
-from work_orders import intake, photo_review
+from work_orders import alerts, intake, photo_review
 from work_orders.review_store import CONFIRMED, FILENAME, Review
 from work_orders.vitals import evidence_ids
 
@@ -31,6 +31,7 @@ class Item:
     photos: tuple = ()
     author: str = ""
     receipt: str = ""
+    alert_key: str = ""
 
     @property
     def summary(self):
@@ -85,6 +86,10 @@ def review_items(review):
             temperature=str(value.get("temperature_c") or ""),
             photos=(source,) if review.picture(source) else (),
         )
+    for n, alert in enumerate(alerts.find(review.data), 1):
+        checked = review.data.get("alert_checks", {}).get(alert.key, "待确认")
+        yield Item("异常", n, alert.kind, alert.line, (alert.source - 1,), checked,
+                   alert_key=alert.key)
 
 
 def screenshot_paths(path, rows):
@@ -235,6 +240,8 @@ class Group:
     def signature(self, item):
         import json
 
+        if item.kind == "异常":
+            return "alert-" + item.alert_key
         raw = (
             self.review.order(item.number)
             if item.kind == "工单"
@@ -260,6 +267,8 @@ class Group:
         item = self.items[idx]
         if item.kind == "工单":
             self.review.confirm(item.number)
+        elif item.kind == "异常":
+            self.review.review_alert(item.alert_key)
         else:
             self.review.confirm_vital(item.number - 1)
         self.bind(self.review)

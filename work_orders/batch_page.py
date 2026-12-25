@@ -33,10 +33,10 @@ from PySide6.QtWidgets import (
 import crm
 import crm_ui
 from design import symbol
-from work_orders import evidence_ui, health_sync
+from work_orders import alerts, evidence_ui
 from work_orders import followup_batch as fb
 from work_orders import multi_review as model
-from work_orders.followup_ui import EntryCard
+from work_orders.followup_ui import build_cards, preview_plan
 from work_orders.photo_review import photo_count
 from work_orders.review_widgets import THEME, EditForm, icon
 
@@ -439,7 +439,7 @@ class BatchPage(QDialog):
             return [i] if g.rows else []
         if g.warning or i in self.issues:
             return []
-        return [(i, j) for j, a in enumerate(g.items) if a.state == "待确认"]
+        return [(i, j) for j, a in enumerate(g.items) if a.state == "待确认" and not a.alert_key]
 
     def status(self, i):
         g = self.groups[i]
@@ -462,6 +462,7 @@ class BatchPage(QDialog):
         if m == "异常":
             return bool(
                 g.warning or i in self.issues or s in ("待补导", "读取失败", "待处理", "识别失败")
+                or any(item.alert_key and item.state == "待确认" for item in g.items)
             )
         if m == "已确认":
             return any(a.state == "已确认" for a in g.items)
@@ -984,6 +985,8 @@ class BatchPage(QDialog):
             if self.embedded:
                 self.reprocess_button(line, i)
             btn(line, "补录测量", self.measure, "link")
+            if not self.embedded:
+                btn(line, f"体温提醒 ≥ {alerts.temperature_limit():.1f} ℃", self.change_reminder, "link")
             if g.screenshot_only:
                 label(out, self.missing_photo_tip(g.screenshot_only), 13, ORANGE, wrap=True)
             for j, item in enumerate(g.items):
@@ -1039,12 +1042,17 @@ class BatchPage(QDialog):
                 self.item_check(l, k)
             elif k in self.available(i):
                 check(l, "选择" + a.title, k in self.selected, lambda k=k: self.select([k]))
-            short(l, a.title, 16)
+            short(l, ("异常 · " if a.alert_key else "") + a.title, 16)
             chip(
                 l, a.state, "warn" if a.state == "待确认" else "mute" if a.state == "已跳过" else "good"
             )
             who, time, _ = g.chats[a.src[0]]
-            if a.vals:
+            if a.alert_key:
+                label(v, f"{who}   ·   消息 {a.src[0]+1:02d}   ·   单独汇总", 13, MID, wrap=True)
+                label(v, a.desc, 14, INK, wrap=True, bg="#FFF5E7", pad="9px", rounding=7)
+                if g.review.picture(a.src[0]+1):
+                    v.addWidget(evidence_ui.picture_button(self, a.src[0]+1), 0, Qt.AlignLeft)
+            elif a.vals:
                 _, nums = h(
                     v, 8, margin=(11, 11, 11, 11), style="background:#F0F8F6;border-radius:8px;"
                 )
@@ -1076,7 +1084,7 @@ class BatchPage(QDialog):
                     )
                     label(note, "后续进展", 12, TEAL, True)
                     label(note, a.hint, 14, INK, wrap=True)
-            if not a.vals and a.state in ("待确认", "已确认") and have_images:
+            if a.kind == "工单" and a.state in ("待确认", "已确认") and have_images:
                 _, photo_line = h(v)
                 label(photo_line, f"相关图片  {len(a.photos)}", 13, MID, True)
                 photo_line.addStretch()
@@ -1093,8 +1101,12 @@ class BatchPage(QDialog):
             else:
                 btn(l, "定位原话", lambda j=j: self.locate(j), "link", "back")
             l.addStretch()
+            if a.alert_key and a.state in ("待确认", "已忽略"):
+                btn(l, "恢复" if a.state == "已忽略" else "忽略",
+                    lambda j=j: self.toggle_alert(i, j), "link")
             if a.state in ("待确认", "已确认"):
-                btn(l, "编辑", lambda k=k: self.edit(k), "link")
+                if not a.alert_key:
+                    btn(l, "编辑", lambda k=k: self.edit(k), "link")
                 if not self.embedded:
                     btn(
                         l,
@@ -1288,6 +1300,25 @@ class BatchPage(QDialog):
     def measure(self, index=None, source=None):
         evidence_ui.measurement_form(self, index, source)
 
+    def change_reminder(self):
+        if evidence_ui.reminder_settings(self):
+            for g in self.groups:
+                if g.review:
+                    g.bind(g.review)
+            self.source = self.source_row = None
+            self.selected.clear()
+            self.render()
+
+    def toggle_alert(self, i, j):
+        g = self.groups[i]
+        try:
+            g.review.review_alert(g.items[j].alert_key, ignore=True)
+            g.bind(g.review)
+        except (OSError, ValueError):
+            self.notify("异常来源发生变化或保存失败，请重新打开草稿。")
+            return
+        self.render()
+
     def show_vitals(self):
         self.refresh_group()
 
@@ -1381,7 +1412,7 @@ class BatchPage(QDialog):
         l.addStretch()
         label(
             l,
-            "仅提交勾选项。血压、体温和心率同步保存到血压表。"
+            "测量可并入同日工单，血压表逐次保存。异常按客户和日期单独汇总。"
             if self.phase == 2
             else "请核对回执，未确认成功的记录请重新查重。",
             13,
@@ -1422,14 +1453,10 @@ class BatchPage(QDialog):
                 existing.setToolTip(record.note)
             panel.review = g.review
             panel.update_state = self.update_state
-            self.cards[i] = []
-            allowed = {(a.kind, a.number) for a in g.items if a.state == "已确认"}
-            for entry, photos in entries:
-                if (entry.kind, entry.number) not in allowed:
-                    continue
-                card = EntryCard(panel, entry, fb.appendable(day), photos, prefer_photos=False)
-                self.cards[i].append(card)
-                b.addWidget(card.view)
+            allowed = {(a.kind, a.number, a.alert_key) for a in g.items if a.state == "已确认"}
+            entries = [(e, photos) for e, photos in entries
+                       if (e.kind, e.number, e.alert_key) in allowed]
+            self.cards[i] = build_cards(panel, b, day, entries)
         body.addStretch()
 
     def update_state(self):
@@ -1438,23 +1465,19 @@ class BatchPage(QDialog):
         self.commit.setEnabled(False)
         selected = {}
         errors = []
+        creates = 0
+        appends = 0
         for i, cards in self.cards.items():
             day = self.plans[i][0]
             choices = [s for c in cards if (s := c.selection())]
-            if not choices:
-                continue
             try:
-                seen = set()
-                for s in choices:
-                    fb.validate(day, s)
-                    if s.entry.needs_service:
-                        if s.identity in seen:
-                            raise crm.CrmError("内容或追加目标重复，请取消一项。")
-                        seen.add(s.identity)
-                health_sync.validate_pending(day.vital_times, day.health_rows, fb.pending(choices))
+                plan = preview_plan(self.groups[i].review, day, cards, choices)
+                creates += sum(g.change.target is None for g in plan)
+                appends += sum(g.change.target is not None and bool(g.change.note) for g in plan)
             except crm.CrmError as exc:
                 errors.append(f"{day.group}　{exc}")
-            selected[i] = choices
+            if choices:
+                selected[i] = choices
         all_choices = [s for choices in selected.values() for s in choices]
         backfills = [s for s in all_choices if s.entry.photo_target]
         count = len(all_choices)
@@ -1467,8 +1490,6 @@ class BatchPage(QDialog):
             self.commit.setText(f"确认提交（{count} 项）")
         self.commit.setEnabled(bool(count) and not errors and not self.submitting)
         actions = [f"{len(selected)} 位客户"]
-        creates = sum(s.entry.needs_service and not s.target for s in all_choices)
-        appends = sum(s.target is not None and s.entry.photo_target is None for s in all_choices)
         health = sum(len(fb.pending(v)) for v in selected.values())
         if creates:
             actions.append(f"新建跟进 {creates} 条")

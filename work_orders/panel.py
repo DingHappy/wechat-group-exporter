@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 import crm
 import crm_ui
 from chat_history import exports
-from work_orders import followup_batch, intake, photo_review
+from work_orders import alerts, evidence_ui, followup_batch, intake, photo_review
 from work_orders.followup_ui import FollowupDialog
 from work_orders.evidence_ui import (
     approve_photos, choose_photos, measurement_form, picture_button, vital_card,
@@ -308,12 +308,15 @@ class OrderDialog(QWidget):
         order_title.addWidget(self.orders_tab)
         self.vitals_tab = button("体温、血压与心率", self.show_vitals, "revert")
         order_title.addWidget(self.vitals_tab)
+        self.alerts_tab = button("异常", self.show_alerts, "revert")
+        order_title.addWidget(self.alerts_tab)
         order_title.addStretch()
         self.done_count = label("", "small")
         order_title.addWidget(self.done_count)
         self.progress = QProgressBar()
         self.progress.setObjectName("done")
-        self.progress.setFixedSize(80, 6)
+        self.progress.setMaximumWidth(80)
+        self.progress.setFixedHeight(6)
         self.progress.setTextVisible(False)
         order_title.addWidget(self.progress)
         order_title.addSpacing(6)
@@ -327,6 +330,8 @@ class OrderDialog(QWidget):
         self.right.addWidget(self.form)
         self.vital_list = ScrollList(11)
         self.right.addWidget(self.vital_list)
+        self.alert_list = ScrollList(11)
+        self.right.addWidget(self.alert_list)
 
     def full_summary(self):
         dlg = QDialog(self)
@@ -393,6 +398,7 @@ class OrderDialog(QWidget):
         self.generate.setVisible(not saved)
         self.orders_tab.setEnabled(not editing)
         self.vitals_tab.setEnabled(not editing)
+        self.alerts_tab.setEnabled(not editing)
         self.local.setEnabled(ready and bool(self.group.text().strip() and self.editor.toPlainText().strip()))
         text = self.editor.toPlainText()
         if self.imported:
@@ -409,15 +415,16 @@ class OrderDialog(QWidget):
         self.open_folder.setVisible(saved)
         self.followup.setVisible(saved)
         orders, measures = followup_batch.counts(self.review) if saved else (0, 0)
-        total = orders + measures
+        flagged = followup_batch.alert_count(self.review) if saved else 0
+        total = orders + measures + flagged
         self.followup.setText(f"提交已确认（{total}）…" if total else "提交已确认…")
-        self.followup.setToolTip(f"预览已确认的 {orders} 张工单、{measures} 次测量，核对后分条提交。"
-                                 if total else "请先确认工单或测量，待核实的内容不会提交。")
+        self.followup.setToolTip(f"预览已确认的 {orders} 张工单、{measures} 次测量、{flagged} 项异常。"
+                                 if total else "请先确认工单、测量或异常，待核实的内容不会提交。")
         self.followup.setEnabled(ready and total > 0)
 
     def open_followup(self):
         if (self.worker or not self.review or self.form.number is not None
-                or not any(followup_batch.counts(self.review))):
+                or not self.followup.isEnabled()):
             return
         try:
             crm.configured()
@@ -582,6 +589,8 @@ class OrderDialog(QWidget):
         self.order_list.verticalScrollBar().setValue(0)
         if item.data.get("vital_signs") and not item.data["orders"]:
             self.show_vitals()
+        elif not item.data["orders"] and alerts.find(item.data):
+            self.show_alerts()
         unread = sum(m.get("photo_kind") in ("待核对", "无法读取") or
                      (m.get("photo_kind") in photo_review.DEVICES and not any(
                          v["source_id"] == m["id"] for v in item.data.get("vital_signs", [])))
@@ -665,16 +674,76 @@ class OrderDialog(QWidget):
         for source in ids:
             box.addWidget(picture_button(self, source, large=True), 0, Qt.AlignLeft)
 
-    def set_mode(self, vitals):
-        self.right.setCurrentWidget(self.vital_list if vitals else self.order_list)
+    def set_mode(self, vitals, *, flagged=False):
+        self.right.setCurrentWidget(self.alert_list if flagged else
+                                    self.vital_list if vitals else self.order_list)
         count = len(self.review.data.get("vital_signs", []))
         self.vitals_tab.setText(f"体温、血压与心率  {count}")
-        for control, selected in ((self.vitals_tab, vitals), (self.orders_tab, not vitals)):
+        self.alerts_tab.setText(f"异常跟进  {len(alerts.find(self.review.data))}")
+        for control, selected in ((self.vitals_tab, vitals), (self.alerts_tab, flagged),
+                                  (self.orders_tab, not flagged and not vitals)):
             control.setObjectName("action" if selected else "revert")
             control.style().unpolish(control)
             control.style().polish(control)
-        self.done_count.setVisible(not vitals)
-        self.progress.setVisible(not vitals and bool(self.cards))
+        self.done_count.setVisible(not (vitals or flagged))
+        self.progress.setVisible(not (vitals or flagged) and bool(self.cards))
+
+    def show_alerts(self):
+        self.set_mode(False, flagged=True)
+        self.update_buttons()
+        pos = self.alert_list.verticalScrollBar().value()
+        self.alert_list.reset()
+        box = self.alert_list.box
+        data = self.review.data
+        flagged = alerts.find(data)
+        line = row(box)
+        done = sum(a.confirmed(data) for a in flagged)
+        line.addWidget(label(f"已确认 {done} / {len(flagged)}", "small"))
+        line.addStretch()
+        line.addWidget(button(f"体温提醒 ≥ {alerts.temperature_limit():.1f} ℃",
+                              self.adjust_reminder, "link"))
+        box.addWidget(label("请逐项对照原话或照片。已确认的异常按时间汇总为一条独立跟进，"
+                            "不会重复上传照片或写入血压表。", "tip", True))
+        if not flagged:
+            box.addWidget(label("这份聊天中没有捕捉到需核对的异常。", "body", True))
+        for a in flagged:
+            state = data.get("alert_checks", {}).get(a.key, "待核实")
+            view, body = frame("order", (13, 12, 13, 12), 9)
+            box.addWidget(view)
+            header = row(body)
+            header.addWidget(label(a.kind, "section", True), 1)
+            header.addWidget(label(state, "pending" if state == "待核实" else "count"))
+            msg = data["messages"][a.source-1]
+            header = "实测" if a.measured_day else "微信"
+            body.addWidget(label(f"{header} {a.clock}　{msg['sender']}　·　消息 {a.source:02d}", "small", True))
+            body.addWidget(label(a.text, "body", True))
+            if self.review.picture(a.source):
+                body.addWidget(picture_button(self, a.source), 0, Qt.AlignLeft)
+            line = row(body)
+            line.addWidget(button("定位原话", lambda a=a: self.locate_alert(a.source), "link"))
+            line.addStretch()
+            if state != CONFIRMED:
+                line.addWidget(button("恢复" if state == "已忽略" else "忽略",
+                                      lambda a=a: self.change_alert(a.key, True), "link"))
+            if state != "已忽略":
+                line.addWidget(button("撤销确认" if state == CONFIRMED else "确认异常",
+                                      lambda a=a: self.change_alert(a.key), "soft"))
+        QTimer.singleShot(0, self, lambda: self.alert_list.verticalScrollBar().setValue(pos))
+
+    def adjust_reminder(self):
+        if evidence_ui.reminder_settings(self):
+            self.show_alerts()
+
+    def change_alert(self, key, ignore=False):
+        if self.apply_change(lambda: self.review.review_alert(key, ignore=ignore)):
+            self.show_alerts()
+            self.info.setText("已更新本机异常核对状态，未提交。")
+
+    def locate_alert(self, source):
+        self.search.clear()
+        self.highlight(None, source)
+        self.chat_list.reveal(self.bubbles[source][0])
+        self.info.setText(f"已定位异常来源  ·  消息 {source:02d}")
 
     def show_orders(self):
         self.set_mode(False)

@@ -108,6 +108,24 @@ class MenuPhotoBackfillTest(TestCase):
             self.assertIn("已齐全", again.cards[0].entry.blocked)
             self.assertFalse(again.cards[0].check.isEnabled())
 
+    def test_keyed_combined_followup_allows_only_meal_photo_repair(self):
+        review = self.review("blue")
+        review.save_vital(None, 1, reading(heart_rate=77))
+        review.confirm_vital(0)
+        at = batch.health.source_time(self.day.date, "09:15")
+        day = replace(self.day, records=(), vital_times=(at,))
+        selections = [batch.Selection(e, ()) for e in batch.entries(review, day)]
+        combined, = batch.plan(review, day, selections)
+        self.assertEqual(combined.change.menu_key, self.old.request)
+        old = replace(self.old, note=combined.change.note)
+        after = replace(day, records=(old,))
+        self.assertFalse(batch.appendable(after))
+        menu, vital = batch.entries(review, after)
+        self.assertFalse(vital.needs_service)
+        self.assertEqual(menu.photo_target, old)
+        repair, = batch.plan(review, after, [batch.Selection(menu, (2,), old)])
+        self.assertEqual(repair.change, api.Change(old, "", (2,), old.request))
+
     def test_prior_attachment_and_local_duplicate_are_skipped(self):
         review = self.review("blue", "green", "green")
         old = replace(self.old, photos=(OLD,))

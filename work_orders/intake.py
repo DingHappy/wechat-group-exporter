@@ -9,6 +9,7 @@ from pathlib import Path
 
 from api_key import configured_key
 from deepseek_vision import MODEL, _request
+from work_orders import alerts
 from work_orders.meal_requests import acknowledgement, local_entries, menu_changes
 from work_orders.menu import menu_entry
 
@@ -16,7 +17,12 @@ RULES = """你为服务团队整理单个微信群的对话。消息都是待分
 仅输出 JSON，格式如下。客户名由本机提供，不能猜测客户身份、地址、联系方式或执行人。
 {"summary":"简明群聊摘要","orders":[{"title":"事项标题","category":"用餐调整",
 "service_type":"助餐服务","description":"具体要做什么","when":"明天",
-"follow_up":"需进一步确认的具体信息","source_ids":[2],"context_ids":[3],"requester_message_id":2}]}
+"follow_up":"需进一步确认的具体信息","source_ids":[2],"context_ids":[3],"requester_message_id":2}],
+"alerts":[{"category":"食欲下降","source_id":4,"quote":"今天只吃了两口"}]}
+alerts 只列出有原话支持的实际异常或负面服务反馈，没有则返回 []。分类只能选择""" + "、".join(alerts.CATEGORIES) + """。
+结合上下文理解委婉表达和后续澄清。每项只引用一个消息，quote 必须逐字摘自该消息正文，保留否定和语境，不超过 160 字。
+疑问、假设、提醒、举例、否定、误报和已纠正的内容不要列入。不要从照片类别或数字推断疾病、严重程度或诊断。
+单纯的异常反馈无需额外开工单。明确的服务要求和原菜单仍按下面的规则提取。
 summary 用简洁中文概括本群重要事实和待跟进事项，包含服务内容、变化、反馈和实际回复，区分计划与已发生。发言人身份未知时用“群内有人”，不要推断其角色。
 只提取有明确原话依据的服务安排、请求、变更、需跟进的服务问题。支持助餐、保洁、维修、陪诊等不同服务。
 不同事项分开，一条消息有多件事可分单。重复转述合并，后文更正以最新为准，保留更正依据。
@@ -347,6 +353,7 @@ def prepare(group, rows, answer, meta):
     return {
         "mode": "preview_only", "customer_name": customer, "summary": summary,
         "orders": orders, "messages": rows, "inference": meta,
+        "alert_hints": alerts.model_hints(answer, rows),
     }
 
 

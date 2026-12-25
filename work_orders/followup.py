@@ -15,7 +15,7 @@ from PIL import Image, ImageOps
 
 import crm
 from crm import CrmError
-from work_orders import health_sync as health, intake, menu_sync
+from work_orders import alerts, health_sync as health, intake, menu_sync
 from work_orders.photo_review import image_bytes
 from work_orders.vitals import evidence_ids
 
@@ -230,6 +230,14 @@ def validate(day, old, addition, count, *, menu_key=""):
         raise CrmError("请填写跟进内容或勾选测量。")
     if count + (len(old.photos) if old else 0) > MAX_PHOTOS:
         raise CrmError("含原照片最多 6 张，请减少本次勾选。")
+    if alerts.is_daily(addition):
+        if menu_key or count or not alerts.can_extend(day, old, addition):
+            raise CrmError("当天异常跟进已变化或无法唯一核对，请刷新后再试。")
+        if units(addition) > MAX_NOTE:
+            raise CrmError(f"当天异常跟进共 {units(addition)} 字，超过 240 字，请减少勾选。")
+        return addition
+    if old and (alerts.is_daily(old.note) or old.request == alerts.day_key(day)):
+        raise CrmError("异常跟进不能追加工单、测量或照片。")
     if menu_key and not addition:
         if menu_sync.originals(day, menu_key) != (old,):
             raise CrmError("无法唯一匹配原菜单跟进，已停止补传。")
@@ -377,7 +385,8 @@ CREATE = """mutation NewFollowup($record:auth_crm_service_records_insert_input!)
 def new_row(day, note, photos, *, menu_key=""):
     # A second click for the same logical note must not create a second service.
     logical = json.dumps([day.group, day.lead, day.date, note], ensure_ascii=False)
-    rid = menu_key or hashlib.sha256(logical.encode()).hexdigest()
+    rid = (alerts.day_key(day) if alerts.is_daily(note)
+           else menu_key or hashlib.sha256(logical.encode()).hexdigest())
     body = dict(action="create", request_id=rid, service_date=day.date, note=note, photos=photos)
     wire = json.dumps(dict(leadId=str(day.lead), body=body), ensure_ascii=False, separators=(",", ":"))
     return dict(lead_id=day.lead, service_date=day.date, actor_site_user_id=day.owner,
@@ -507,6 +516,7 @@ def write_records(review, day, operations, cache, vitals=()):
         for rid, (old, note, photos, menu_key) in zip(ids, prepared):
             row = records[rid]
             if (row.note != note or row.actor != day.owner or row.photos != tuple(photos)
+                    or (alerts.is_daily(note) and row.request != alerts.day_key(day))
                     or (menu_key and not old and row.request != menu_key)
                     or (old and row.id != old.id)
                     or (old and old.id in backfills and (

@@ -3,7 +3,7 @@
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLineEdit, QVBoxLayout
 
-from work_orders import evidence_ui
+from work_orders import alerts, evidence_ui
 from work_orders.batch_page import (
     INK,
     MID,
@@ -142,6 +142,9 @@ class ResultsPage(BatchPage):
             button.setChecked(active)
         bar.addStretch()
         ids = self.visible_ids()
+        if any(self.groups[i].review for i in ids):
+            btn(bar, f"体温提醒 ≥ {alerts.temperature_limit():.1f} ℃",
+                self.change_reminder, "link").setToolTip("修改本机所有群的体温提醒值")
         rows = sum(len(self.groups[i].rows) for i in ids)
         photos = sum(self.groups[i].photos for i in ids)
         prefix = "筛选出 " if len(ids) != len(self.groups) else ""
@@ -161,7 +164,7 @@ class ResultsPage(BatchPage):
         return [
             (i, j)
             for j, item in enumerate(group.items)
-            if item.state in ("待确认", "已确认")
+            if item.kind != "异常" and item.state in ("待确认", "已确认")
         ]
 
     def toggle_button(self, layout, keys, i=None):
@@ -334,10 +337,14 @@ class ResultsPage(BatchPage):
         _, header = h(card, 11, (0, 0, 0, 9))
         short(header, g.name, 16, name=True)
         orders = sum(a.kind == "工单" for a in g.items)
-        measurements = len(g.items) - orders
+        measurements = sum(a.kind == "测量" for a in g.items)
+        flagged = sum(a.kind == "异常" and a.state != "已忽略" for a in g.items)
         count = sum(a.state in ("已确认", "已提交") for a in g.items)
         label(header, f"{orders} 张工单   ·   {measurements} 次测量", 13, MID)
-        label(header, f"已确认 {count} / {len(g.items)}", 13, TEAL, True)
+        if flagged:
+            chip(header, f"异常 {flagged}", "warn").setToolTip("请逐项核对，批量全选会跳过异常。")
+        total = sum(a.state != "已忽略" for a in g.items)
+        label(header, f"已确认 {count} / {total}", 13, TEAL, True)
         btn(header, "查看聊天", lambda: self.open_item(i), "link", "chat")
         self.group_toggle(header, i)
         warning = self.issues.get(i) or g.warning
@@ -358,10 +365,12 @@ class ResultsPage(BatchPage):
                     if v
                 ]
                 title = "与".join(kinds) or item.title
-            heading = label(line, title, 14, INK, True)
+            heading = label(line, "异常跟进" if item.alert_key else title, 14,
+                            ORANGE if item.alert_key else INK, True)
             heading.setFixedWidth(132)
             heading.setToolTip(title)
-            heading.setText(heading.fontMetrics().elidedText(title, Qt.ElideRight, 130))
+            if not item.alert_key:
+                heading.setText(heading.fontMetrics().elidedText(title, Qt.ElideRight, 130))
             if item.vals:
                 high, low, pulse = item.vals
                 text = "    ·    ".join(
@@ -379,6 +388,9 @@ class ResultsPage(BatchPage):
             label(line, text, 14, INK, wrap=True, grow=1)
             if item.receipt or item.state == "已提交":
                 chip(line, "已提交").setToolTip(item.receipt)
+            elif item.alert_key and item.state != "已确认":
+                btn(line, "恢复" if item.state == "已忽略" else "忽略",
+                    lambda j=j: self.toggle_alert(i, j), "link")
             elif item.photos:
                 label(line, f"{len(item.photos)} 张图", 12, MID)
             btn(
@@ -419,15 +431,18 @@ class ResultsPage(BatchPage):
             content.setSpacing(5)
             short(content, g.name, 15, name=True)
             if g.review:
-                orders = sum(not a.vals for a in g.items)
-                detail = f"{orders} 张工单   ·   {len(g.items) - orders} 次测量"
+                orders = sum(a.kind == "工单" for a in g.items)
+                readings = sum(a.kind == "测量" for a in g.items)
+                detail = f"{orders} 张工单   ·   {readings} 次测量"
             else:
                 detail = f"{len(g.rows)} 条消息   ·   {g.photos} 张原图"
             label(content, detail, 13, MID)
             status = self.status(i)
             if g.review and not (g.warning or i in self.issues):
                 count = sum(a.state in ("已确认", "已提交") for a in g.items)
-                status = f"已确认 {count} / {len(g.items)} 项"
+                flagged = sum(a.kind == "异常" and a.state == "待确认" for a in g.items)
+                total = sum(a.state != "已忽略" for a in g.items)
+                status = f"{flagged} 项异常待核对" if flagged else f"已确认 {count} / {total} 项"
             label(content, status, 13, ORANGE if g.warning else TEAL, True)
             tile.setFixedHeight(88)
             if i == self.focused:
@@ -567,6 +582,8 @@ class ResultsPage(BatchPage):
             self.identify.setToolTip(self.batch_summary() + "。" + tip)
         else:
             tip = "勾选仅在本机确认。预览时查询 CRM，确认提交后才写入。"
+            if any(a.kind == "异常" and a.state == "待确认" for i in visible for a in self.groups[i].items):
+                tip = "异常需逐项勾选，全选会跳过。已确认的异常按客户和日期单独汇总。"
             if not total and self.retry_checks:
                 summary = f"{len(self.retry_checks)} 个群待补导"
                 tip = "请解锁手机并打开微信，点击「批量补导」后将依次自动进群。"

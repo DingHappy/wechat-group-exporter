@@ -1,4 +1,4 @@
-"""Preview confirmed work and measurements separately before one explicit submission."""
+"""Preview the actual service notes and independent readings before submission."""
 from datetime import datetime
 
 from PySide6.QtCore import QDate, Qt
@@ -9,13 +9,13 @@ from PySide6.QtWidgets import (
 
 import crm
 import crm_ui
-from work_orders import followup as service, followup_batch as batch, health_sync
+from work_orders import followup as service, followup_batch as batch
 from work_orders.evidence_ui import picture_button
 from work_orders.review_widgets import HistoryBox, ScrollList, button, divider, frame, label, row
 
 
 class EntryCard:
-    def __init__(self, dialog, entry, targets, photos, *, prefer_photos):
+    def __init__(self, dialog, entry, targets, photos, *, prefer_photos, orders=()):
         self.entry = entry
         self.targets = targets
         self.view, box = frame("order", (14, 12, 14, 12), 8)
@@ -45,18 +45,27 @@ class EntryCard:
             for rec in targets:
                 self.target.addItem(f"追加至 #{rec.id}　{rec.note.splitlines()[0][:12]}")
             top.addWidget(self.target)
+        elif entry.kind == "测量" and entry.needs_service and not entry.blocked:
+            self.target.clear()
+            self.target.addItem("自动匹配", None)
+            self.target.addItem("单独跟进", 0)
+            for number, clock in orders:
+                self.target.addItem(f"合并至工单 {number:02d}　{clock}", number)
+            self.target.setToolTip("优先匹配同一微信时间的工单。只有一张同日工单时可跨时段合并。")
+            top.addWidget(self.target)
         else:
             self.target.hide()
             if not entry.blocked:
-                action = "新建工单跟进"
-                if entry.kind == "测量":
-                    action = ("新建跟进和血压表记录" if entry.vital else "新建测量跟进")
-                    if not entry.needs_service:
-                        action = "仅补血压表"
+                action = {"工单": "新建工单跟进", "测量": "仅补血压表"}[entry.kind]
                 top.addWidget(label(action, "type"))
         divider(box)
         text = entry.note.splitlines()[0] if entry.photo_target else entry.note
-        box.addWidget(label(text, "body", True))
+        self.body = label(text, "body", True)
+        self.original = self.body.text()
+        box.addWidget(self.body)
+        self.association = label("", "type", True)
+        self.association.hide()
+        box.addWidget(self.association)
         if entry.hint:
             box.addWidget(label(entry.hint, "bad" if entry.review_id else "small", True))
         self.images = []
@@ -74,24 +83,108 @@ class EntryCard:
             line.addWidget(selected)
             line.addStretch()
             selected.toggled.connect(dialog.update_state)
-        self.hint = label("", "bad", True)
-        self.hint.hide()
-        box.addWidget(self.hint)
         self.check.toggled.connect(dialog.update_state)
         self.target.currentIndexChanged.connect(dialog.update_state)
 
     def selection(self):
         enabled = self.check.isChecked() and not self.entry.blocked
         self.target.setEnabled(enabled)
-        self.hint.hide()
         for _, check, available in self.images:
             check.setEnabled(enabled and available)
         if not enabled:
             return None
         photos = tuple(mid for mid, check, available in self.images if available and check.isChecked())
+        if self.entry.kind == "测量":
+            return batch.Selection(self.entry, photos, join_order=self.target.currentData())
         idx = self.target.currentIndex()
         target = self.entry.photo_target or (self.targets[idx - 1] if idx > 0 else None)
         return batch.Selection(self.entry, photos, target)
+
+
+class AlertChoice:
+    """Keep individual checkboxes under one shared daily note."""
+    def __init__(self, dialog, entry, layout, body, association, prefer_photos):
+        self.entry, self.body, self.association = entry, body, association
+        self.original = "未勾选可提交的异常。"
+        line = row(layout)
+        self.check = QCheckBox(entry.hint)
+        self.check.setAccessibleName(entry.title + " " + entry.note)
+        self.check.setEnabled(not entry.blocked)
+        self.check.setChecked(not entry.blocked and not prefer_photos)
+        line.addWidget(self.check)
+        line.addWidget(label(entry.note, "small", True), 1)
+        if entry.blocked:
+            line.addWidget(label(entry.blocked, "count", True), 1)
+        self.check.toggled.connect(dialog.update_state)
+
+    def selection(self):
+        if self.check.isChecked() and not self.entry.blocked:
+            return batch.Selection(self.entry, ())
+        return None
+
+
+def build_cards(dialog, layout, day, entries, *, prefer_photos=False):
+    targets = batch.appendable(day)
+    orders = order_options(dialog.review, day, entries)
+    cards = []
+    alert_box = None
+    for entry, photos in entries:
+        if entry.kind == "异常":
+            if alert_box is None:
+                view, alert_box = frame("order", (14, 12, 14, 12), 8)
+                layout.addWidget(view)
+                line = row(alert_box)
+                line.addWidget(label("独立异常跟进", "section"))
+                line.addStretch()
+                association = label("", "type")
+                line.addWidget(association)
+                body = label("", "body", True)
+                alert_box.addWidget(body)
+                divider(alert_box)
+                alert_box.addWidget(label("勾选要汇总的消息，照片仅供本机核对", "small"))
+            card = AlertChoice(dialog, entry, alert_box, body, association, prefer_photos)
+        else:
+            card = EntryCard(dialog, entry, targets, photos, prefer_photos=prefer_photos, orders=orders)
+            layout.addWidget(card.view)
+        cards.append(card)
+    return cards
+
+
+def order_options(review, day, entries):
+    clocks = batch.order_clocks(review, day)
+    return [(e.number, clocks[e.number]) for e, _ in entries if e.kind == "工单"
+            and e.number in clocks and not e.blocked and not e.photo_target]
+
+
+def preview_plan(review, day, cards, choices):
+    """Show the full merged note once, with a destination on each source card."""
+    by_entry = {card.entry: card for card in cards}
+    for card in cards:
+        card.body.setText(card.original)
+        card.association.hide()
+    plan = batch.plan(review, day, choices)
+    for group in plan:
+        first, *others = group.members
+        card = by_entry[first]
+        if first.kind == "异常":
+            card.body.setText(group.change.note)
+            target = group.change.target
+            label_text = f"补充至 #{target.id}" if target else "单独新建 1 条跟进"
+            card.association.setText(f"本次 {len(group.members)} 项异常　·　{label_text}")
+            card.association.show()
+        elif others:
+            measurements = "、".join(e.title for e in others)
+            card.body.setText(group.change.note)
+            card.association.setText(f"已合并{measurements}　·　共 {len(group.change.photos)} 张照片")
+            card.association.show()
+            for entry in others:
+                member = by_entry[entry]
+                member.association.setText(f"合并至{first.title}，不另建跟进")
+                member.association.show()
+        elif first.kind == "测量":
+            card.association.setText("单独新建测量跟进")
+            card.association.show()
+    return plan
 
 
 class FollowupDialog(QDialog):
@@ -168,9 +261,10 @@ class FollowupDialog(QDialog):
         line = row(content)
         line.addWidget(label("已确认内容", "section"))
         orders, readings = batch.counts(self.review)
-        line.addWidget(label(f"工单 {orders}　测量 {readings}", "counter"))
+        flagged = batch.alert_count(self.review)
+        line.addWidget(label(f"工单 {orders}　测量 {readings}　异常 {flagged}", "counter"))
         line.addStretch()
-        line.addWidget(label("每项单独保存", "type"))
+        line.addWidget(label("异常单独汇总" if flagged else "测量可合并至工单", "type"))
         self.options = ScrollList(10)
         content.addWidget(self.options, 1)
         self.notice = label("", "small", True)
@@ -237,15 +331,11 @@ class FollowupDialog(QDialog):
             self.targets.addItem(item)
         self.targets.setVisible(bool(day.records))
         self.original_title.setVisible(bool(day.records))
-        self.original.setPlaceholderText("当天还没有跟进记录。右侧每项将分别新建一条。")
-        targets = batch.appendable(day)
+        self.original.setPlaceholderText("当天还没有跟进记录。")
         if cards is None:
             cards = batch.preview_cards(self.review, day)
         first = next((entry.photo_target for entry, _ in cards if entry.photo_target), None)
-        for entry, photos in cards:
-            card = EntryCard(self, entry, targets, photos, prefer_photos=bool(first))
-            self.cards.append(card)
-            self.options.box.addWidget(card.view)
+        self.cards = build_cards(self, self.options.box, day, cards, prefer_photos=bool(first))
         if day.records:
             review_id = first.id if first else next(
                 (c.entry.review_id for c in self.cards if c.entry.review_id), None)
@@ -264,43 +354,28 @@ class FollowupDialog(QDialog):
             return
         self.commit.setEnabled(False)
         self.commit.setText("确认提交")
-        choices = []
-        errors = []
-        identities = set()
-        for card in self.cards:
-            selection = card.selection()
-            if not selection:
-                continue
-            choices.append(selection)
-            try:
-                batch.validate(self.day, selection)
-                if not selection.entry.needs_service:
-                    continue
-                identity = selection.identity
-                if identity in identities:
-                    raise crm.CrmError("内容或追加目标重复，请取消一项或选择新建。")
-                identities.add(identity)
-            except crm.CrmError as exc:
-                errors.append(str(exc))
-                card.hint.setText(str(exc))
-                card.hint.show()
+        choices = [s for card in self.cards if (s := card.selection())]
         images = sum(len(s.photos) for s in choices)
         vitals = batch.pending(choices)
         tips = []
+        if any(s.entry.alert_key for s in choices):
+            tips.append("异常仅保存已确认的文字或读数，不重复上传图片。")
         if any(s.entry.kind == "测量" for s in choices):
             tips.append("血压、体温和心率同步保存到血压表，照片随跟进保存。")
         if images:
             tips.append("所选照片随跟进上传，持有直链的人无需登录即可查看。")
         self.notice.setText(" ".join(tips))
         self.notice.setStyleSheet("color:#A1433B" if images else "")
+        try:
+            plan = preview_plan(self.review, self.day, self.cards, choices)
+        except crm.CrmError as exc:
+            self.status.setText(str(exc))
+            return
         if not choices:
             if any(c.entry.review_id for c in self.cards):
                 self.status.setText("有菜单无法核对发送时间，已默认跳过。")
             else:
                 self.status.setText("没有待提交的记录。已跳过重复或未选中的内容。")
-            return
-        if errors:
-            self.status.setText("请核对提示。需要修改时，返回编辑并重新确认。")
             return
         backfills = [s for s in choices if s.entry.photo_target]
         if backfills:
@@ -312,19 +387,15 @@ class FollowupDialog(QDialog):
             self.commit.setText(f"确认补传 {images} 张照片")
             self.commit.setEnabled(not self.busy)
             return
-        try:
-            health_sync.validate_pending(self.day.vital_times, self.day.health_rows, vitals)
-        except crm.CrmError as exc:
-            self.status.setText(str(exc) + " 请分开核对。")
-            return
-        edits = sum(s.target is not None for s in choices)
-        creates = sum(s.entry.needs_service for s in choices) - edits
+        edits = sum(group.change.target is not None for group in plan)
+        creates = len(plan) - edits
         actions = [f"新建跟进 {creates} 条"]
         if edits:
             actions.append(f"追加跟进 {edits} 条")
         actions.extend((f"新增血压表记录 {len(vitals)} 条", f"照片 {images} 张"))
         self.status.setText("　·　".join(actions))
-        self.commit.setText(f"确认提交 {len(choices)} 条")
+        unit = "项" if any(len(g.members) > 1 for g in plan) else "条"
+        self.commit.setText(f"确认提交 {len(choices)} {unit}")
         self.commit.setEnabled(not self.busy)
 
     def send(self):

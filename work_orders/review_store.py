@@ -8,6 +8,7 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
+from work_orders import alerts
 from work_orders.photo_review import KINDS, PHOTO, image_bytes, photo_path
 from work_orders.vitals import draft, update_summary, validate_reading
 
@@ -45,6 +46,11 @@ def validate(data):
     """Validate saved previews, including the original pre-review JSON format."""
     invalid = ValueError("工单记录不完整或格式不正确。")
     if not isinstance(data, dict) or data.get("mode") != "preview_only":
+        raise invalid
+    checks = data.get("alert_checks", {})
+    if not isinstance(checks, dict) or not all(
+            isinstance(k, str) and re.fullmatch("[0-9a-f]{64}", k)
+            and v in (CONFIRMED, "已忽略") for k, v in checks.items()):
         raise invalid
     if "service_summary" in data:
         base = data["service_summary"]
@@ -248,6 +254,18 @@ class Review:
             updated["preview_status"] = PENDING
             updated.pop("confirmed_at", None)
         self._replace(updated)
+
+    def review_alert(self, key, *, ignore=False):
+        """Confirm only the exact evidence shown, never a replacement at the same index."""
+        if not any(a.key == key for a in alerts.find(self.data)):
+            raise ValueError("异常来源或提醒值已变化，请重新核对。")
+        checks = self.data.get("alert_checks", {}).copy()
+        state = "已忽略" if ignore else CONFIRMED
+        if checks.get(key) == state:
+            checks.pop(key)
+        else:
+            checks[key] = state
+        self._save(self.data["orders"], alert_checks=checks)
 
     def attach(self, number, ids):
         old = self.order(number)

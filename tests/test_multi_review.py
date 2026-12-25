@@ -325,6 +325,31 @@ class MultiReviewTests(TestCase):
     def lookup(self, group, date, *, vital_times):
         return api.Day(group, date, 10 + self.names.index(group), 9, "测试", (), vital_times)
 
+    def test_combined_preview_changes_per_customer_and_keeps_health_inserts(self):
+        g = self.groups[0]
+        menu = "4月1日\n西红柿炒蛋\n炒青菜\n主食：米饭一份\n辅食：红薯"
+        g.open(self.make("C", g.name, "上午9:01", menu), {})
+        w = self.review()
+        g.review.save_vital(None, 1, dict(systolic_mmhg=116, diastolic_mmhg=71,
+                                          heart_rate_bpm=76, temperature_c=None,
+                                          measured_at=None, lead_id=None))
+        g.bind(g.review)
+        w.confirm([(0, 0), (0, 1), (1, 0)])
+        with patch.object(api, "lookup", side_effect=self.lookup), patch.object(fb, "submit") as submit:
+            w.preview()
+            self.assertTrue(w.commit.isEnabled(), w.message.text())
+            self.assertIn("新建跟进 2 条", w.message.text())
+            self.assertIn("血压表 2 条", w.message.text())
+            order, vital = w.cards[0]
+            self.assertIn("116/71", order.body.text())
+            self.assertNotIn("118/75", order.body.text())
+            vital.target.setCurrentIndex(vital.target.findData(0))
+            self.assertNotIn("116/71", order.body.text())
+            self.assertIn("新建跟进 3 条", w.message.text())
+            vital.check.click()
+            self.assertIn("血压表 1 条", w.message.text())
+            submit.assert_not_called()
+
     def test_photo_backfill_and_different_customer_create_share_one_confirmation(self):
         g = self.groups[0]
         self.add_photos(g, "green")

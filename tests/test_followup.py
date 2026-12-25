@@ -66,12 +66,24 @@ class FollowupTest(TestCase):
         self.assertEqual(len(d.cards), 2)
         self.assertEqual(d.original.toPlainText(), self.old.note)
         self.assertTrue(d.original.isReadOnly())
-        self.assertEqual(d.commit.text(), "确认提交 2 条")
+        self.assertEqual(d.commit.text(), "确认提交 2 项")
+        self.assertIn("新建跟进 1 条", d.status.text())
         self.assertTrue(d.commit.isEnabled())
         order, vital = d.cards
         self.assertIn("后续进展", order.entry.note)
         self.assertNotIn("心率", order.entry.note)
         self.assertIn("心率 72", vital.entry.note)
+        self.assertIn("心率 72", order.body.text())
+        self.assertIn("工单 01", vital.association.text())
+        vital.target.setCurrentIndex(vital.target.findData(0))
+        self.assertNotIn("心率", order.body.text())
+        self.assertIn("新建跟进 2 条", d.status.text())
+        vital.target.setCurrentIndex(vital.target.findData(1))
+        self.assertIn("心率 72", order.body.text())
+        order.check.click()
+        self.assertFalse(d.commit.isEnabled())
+        order.check.click()
+        vital.target.setCurrentIndex(0)
         self.assertIsNone(order.selection().target)
         order.target.setCurrentIndex(1)
         self.assertEqual(order.selection().target, self.old)
@@ -149,7 +161,7 @@ class FollowupTest(TestCase):
         self.review.data["vital_signs"][0]["lead_id"] = 23
         self.assertIn("客户 ID", batch.entries(self.review, self.day)[1].blocked)
 
-    def test_one_click_two_distinct_records(self):
+    def test_explicit_separate_service_records(self):
         self.confirm_both()
         entries = batch.entries(self.review, self.day)
         sent = [replace(self.old, id=i+78, version=1, note=e.note, photos=())
@@ -157,7 +169,8 @@ class FollowupTest(TestCase):
         result = {"row0": {"id": "78"}, "row1": {"id": "79"}, "health0": {"id": "42"}}
         with patch.object(f, "lookup", side_effect=[self.day, replace(self.day, records=tuple(sent), health_rows=(self.saved,))]), \
                 patch.object(f, "graphql", return_value=result) as graph:
-            records = batch.submit(self.review, self.day, [batch.Selection(e, ()) for e in entries], {})
+            records = batch.submit(self.review, self.day, [batch.Selection(entries[0], ()),
+                                   batch.Selection(entries[1], (), join_order=0)], {})
         self.assertEqual(records, f.Receipt(tuple(sent), (self.saved,)))
         graph.assert_called_once()
         op, vars_ = graph.call_args.args
@@ -170,6 +183,87 @@ class FollowupTest(TestCase):
         self.assertNotIn("心率", vars_["entry0"]["note"])
         self.assertIn("心率 72", vars_["entry1"]["note"])
         self.assertNotEqual(vars_["entry1"]["request_id"],vars_["entry0"]["request_id"])
+
+    def test_one_service_and_independent_vitals_round_trip(self):
+        self.confirm_both()
+        self.review.save_vital(None, 1, reading(temperature=36.7))
+        self.review.confirm_vital(1)
+        choices = [batch.Selection(e, ()) for e in batch.entries(self.review, self.day)]
+        combined, = batch.plan(self.review, self.day, choices)
+        self.assertEqual(combined.change.note, choices[0].entry.note +
+                         "\n测量　微信 09:20　血压 108/69 mmHg，心率 72 次/分，体温 36.7 ℃")
+        sent = replace(self.old, id=78, version=1, note=combined.change.note, photos=())
+        temp = replace(self.saved, id=43, reading=choices[2].entry.vital)
+        after = replace(self.day, records=(sent,), health_rows=(self.saved, temp))
+        reply = {"row0": {"id": 78}, "health0": {"id": 42}, "health1": {"id": 43}}
+        with patch.object(f, "lookup", side_effect=[self.day, after]), \
+                patch.object(f, "graphql", return_value=reply) as graph:
+            receipt = batch.submit(self.review, self.day, choices, {})
+        self.assertEqual(receipt, f.Receipt((sent,), (self.saved, temp)))
+        query, params = graph.call_args.args
+        self.assertEqual(query.count("insert_auth_crm_service_records_one"), 1)
+        self.assertEqual(query.count("insert_auth_crm_lead_vital_signs_one"), 2)
+        self.assertNotIn("update_", query)
+        self.assertEqual(params["entry0"]["note"], sent.note)
+        self.assertEqual(params["vital1"]["temperature_c"], 36.7)
+        self.assertTrue(all(e.blocked for e in batch.entries(self.review, after)))
+        only = batch.entries(self.review, replace(after, health_rows=(self.saved,)))[2]
+        self.assertFalse(only.needs_service)
+        self.assertEqual(only.vital, temp.reading)
+        self.assertEqual(batch.plan(self.review, after, []), [])
+        self.net.assert_not_called()
+
+    def test_multiple_orders_use_source_times_and_keep_their_photos(self):
+        self.confirm_both()
+        data = self.review.data
+        first = data["orders"][0]
+        data["orders"].append(dict(first, index=2, title="第二张", source_ids=[2], context_ids=[]))
+        messages = data["messages"]
+        messages[1]["time"] = "下午4:28"
+        messages[2]["time"] = "16:28"
+        data["vital_signs"].append(dict(data["vital_signs"][0], source_id=3))
+        other = health.source_time(self.day.date, "16:28")
+        day = replace(self.day, vital_times=(self.time, other))
+        messages[0].update(photo_sha256="a"*64, photo_kind="血压计")
+        messages[1].update(photo_sha256="b"*64, photo_kind="餐食")
+        messages[2].update(photo_sha256="c"*64, photo_kind="血压计")
+        first["photo_ids"] = [2]
+        choices = [batch.Selection(e, e.photos) for e in batch.entries(self.review, day)]
+        a, b, x, y = choices
+        plan = batch.plan(self.review, day, choices)
+        self.assertEqual([g.change.photos for g in plan], [(2, 1), (3,)])
+        self.assertIn("09:20", plan[0].change.note)
+        self.assertIn("16:28", plan[1].change.note)
+        self.assertEqual(len(batch.plan(self.review, day, [a, y])), 2)
+        messages[1]["time"] = "上午9:20"
+        self.assertEqual(len(batch.plan(self.review, day, [a, b, x])), 3)
+        plan = batch.plan(self.review, day, [a, b, replace(x, join_order=2)])
+        self.assertEqual([g.change.photos for g in plan], [(2,), (1,)])
+        with self.assertRaises(crm.CrmError):
+            batch.plan(self.review, day, [a, replace(x, join_order=2)])
+        with self.assertRaises(crm.CrmError):
+            batch.plan(self.review, replace(day, group="其他群"), choices)
+
+    def test_sole_order_keeps_other_times_but_not_other_days_or_overflow(self):
+        self.confirm_both()
+        item = self.review.data["vital_signs"][0]
+        item["source_id"] = 2
+        self.review.data["messages"][1]["time"] = "16:28"
+        item["measured_at"] = "2025-04-01T16:30:23+08:00"
+        day = replace(self.day, vital_times=(health.instant(item["measured_at"]),))
+        a, x = [batch.Selection(e, ()) for e in batch.entries(self.review, day)]
+        joined, = batch.plan(self.review, day, [a, x])
+        self.assertIn("04-01 16:30:23", joined.change.note)
+        for entry in [replace(a.entry, note="长"*220), replace(a.entry, photos=tuple(range(6)))]:
+            big = batch.Selection(entry, entry.photos)
+            with self.assertRaisesRegex(crm.CrmError, "合并后"):
+                batch.plan(self.review, day, [big, batch.Selection(replace(x.entry, photos=(9,)), (9,))])
+        item["measured_at"] = "2025-04-02T16:30:23+08:00"
+        day = replace(day, vital_times=(health.instant(item["measured_at"]),))
+        a, x = [batch.Selection(e, ()) for e in batch.entries(self.review, day)]
+        self.assertEqual(len(batch.plan(self.review, day, [a, x])), 2)
+        with self.assertRaises(crm.CrmError):
+            batch.plan(self.review, day, [a, replace(x, join_order=1)])
 
     def test_append_order_create_measurement(self):
         self.confirm_both()
