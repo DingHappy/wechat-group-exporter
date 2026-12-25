@@ -5,7 +5,7 @@ import json
 import re
 import unicodedata
 
-from work_orders import health_sync
+from work_orders import daily, health_sync
 from work_orders.menu import menu_entry
 
 
@@ -68,7 +68,9 @@ def append_tag(key):
 def originals(day, key):
     """Only stored source identifiers can authorize a photo-only update."""
     tag = append_tag(key)
-    return tuple(row for row in day.records if row.request == key or tag in row.note.splitlines())
+    return tuple(row for row in day.records
+                 if row.request == key or tag in row.note.splitlines()
+                 or (row.request == daily.day_key(day) and daily.tagged(row.note, key)))
 
 
 def match(day, menu, old_note, old_request):

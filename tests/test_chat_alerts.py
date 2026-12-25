@@ -271,7 +271,7 @@ class ChatAlertsTest(TestCase):
                     site_user=dict(id=23, status="active", real_name="示例"))
         empty = dict(lead=[lead], records=[])
         row = dict(id=7, actor_site_user_id=23, actor_name_snapshot="示例", version=1,
-                   note=note, photos=[], request_id=alerts.day_key(self.day))
+                   note=note, photos=[], deleted_at=None, request_id=alerts.day_key(self.day))
         for status in ("abnormal", "normal", None):
             record = dict(row, status=status) if status else row
             replies = [empty, {"write": {"id": 7}}, dict(lead=[lead], records=[record]), empty]

@@ -410,6 +410,7 @@ class BatchPage(QDialog):
         self.grid = True
         self.cache = {}
         self.issues = {}
+        self.recheck = None
         self.exports = {
             i
             for i, g in enumerate(groups)
@@ -1376,9 +1377,12 @@ class BatchPage(QDialog):
         self.exports.clear()
         self.goto(1)
 
-    def preview(self):
+    def preview(self, *, recheck=None):
         # Only the preview button performs read-only matching. A separate click writes.
-        chosen = sorted({i for i, j in self.items("已确认") if i in self.visible_ids()})
+        if recheck is None:
+            chosen = sorted({i for i, j in self.items("已确认") if i in self.visible_ids()})
+        else:
+            chosen = [recheck] if recheck in self.visible_ids() else []
         if not chosen:
             return
 
@@ -1404,6 +1408,7 @@ class BatchPage(QDialog):
         except crm.CrmError as exc:
             self.notify(str(exc))
             return
+        self.recheck = recheck
         self.goto(2)
 
     def overview(self, r):
@@ -1413,7 +1418,7 @@ class BatchPage(QDialog):
         l.addStretch()
         label(
             l,
-            "测量可并入同日工单，血压表逐次保存。异常按客户和日期单独汇总。"
+            "同日服务和测量汇总为一条，异常单独汇总。已删除跟进默认跳过。"
             if self.phase == 2
             else "请核对回执，未确认成功的记录请重新查重。",
             13,
@@ -1454,10 +1459,18 @@ class BatchPage(QDialog):
                 existing.setToolTip(record.note)
             panel.review = g.review
             panel.update_state = self.update_state
-            allowed = {(a.kind, a.number, a.alert_key) for a in g.items if a.state == "已确认"}
+            state = "已提交" if self.recheck == i else "已确认"
+            allowed = {(a.kind, a.number, a.alert_key) for a in g.items if a.state == state}
             entries = [(e, photos) for e, photos in entries
                        if (e.kind, e.number, e.alert_key) in allowed]
             self.cards[i] = build_cards(panel, b, day, entries)
+            if self.recheck == i:
+                for card in self.cards[i]:
+                    card.check.setChecked(False)
+                    for _, photo, _ in getattr(card, "images", ()):
+                        photo.setChecked(False)
+                label(b, "本次仅核对本机已提交项。已删除跟进默认跳过，只有手动勾选后才会恢复。",
+                      13, MID, wrap=True)
         body.addStretch()
 
     def update_state(self):
@@ -1468,13 +1481,16 @@ class BatchPage(QDialog):
         errors = []
         creates = 0
         appends = 0
+        restores = 0
         for i, cards in self.cards.items():
             day = self.plans[i][0]
             choices = [s for c in cards if (s := c.selection())]
             try:
                 plan = preview_plan(self.groups[i].review, day, cards, choices)
                 creates += sum(g.change.target is None for g in plan)
-                appends += sum(g.change.target is not None and bool(g.change.note) for g in plan)
+                appends += sum(g.change.target is not None and bool(g.change.note)
+                               and not g.change.restore for g in plan)
+                restores += sum(g.change.restore for g in plan)
             except crm.CrmError as exc:
                 errors.append(f"{day.group}　{exc}")
             if choices:
@@ -1485,7 +1501,9 @@ class BatchPage(QDialog):
         photos = sum(len(s.photos) for s in all_choices)
         extra = sum(len(s.photos) for s in backfills)
         self.send_plan = selected
-        if count and len(backfills) == count:
+        if restores:
+            self.commit.setText(f"确认恢复并提交（{count} 项）")
+        elif count and len(backfills) == count:
             self.commit.setText(f"确认补传（{extra} 张）")
         else:
             self.commit.setText(f"确认提交（{count} 项）")
@@ -1496,6 +1514,8 @@ class BatchPage(QDialog):
             actions.append(f"新建跟进 {creates} 条")
         if appends:
             actions.append(f"追加跟进 {appends} 条")
+        if restores:
+            actions.append(f"恢复并更新 {restores} 条")
         if health:
             actions.append(f"血压表 {health} 条")
         if photos > extra:

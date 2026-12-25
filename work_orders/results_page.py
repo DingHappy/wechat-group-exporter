@@ -3,7 +3,7 @@
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import QComboBox, QHBoxLayout, QLineEdit, QVBoxLayout
 
-from work_orders import alerts, evidence_ui
+from work_orders import alerts, daily, evidence_ui, followup_batch as fb
 from work_orders.batch_page import (
     INK,
     MID,
@@ -49,6 +49,7 @@ class ResultsPage(BatchPage):
         self.areas = {}
         self.jump = False
         self.previous_view = True
+        self.expanded_days = set()
         super().__init__(parent, destination, groups, saved, **kwargs)
         self.setAccessibleName("历史核对" if history else "本次结果")
 
@@ -340,16 +341,34 @@ class ResultsPage(BatchPage):
         measurements = sum(a.kind == "测量" for a in g.items)
         flagged = sum(a.kind == "异常" and a.state != "已忽略" for a in g.items)
         count = sum(a.state in ("已确认", "已提交") for a in g.items)
-        label(header, f"{orders} 张工单   ·   {measurements} 次测量", 13, MID)
+        dated = bool(g.day and g.items and daily.verified(g.review, g.day))
+        caption = f"{g.day}   ·   {orders} 项服务" if dated else f"{orders} 张工单"
+        label(header, f"{caption}   ·   {measurements} 次测量", 13, MID)
         if flagged:
             chip(header, f"异常 {flagged}", "warn").setToolTip("请逐项核对，批量全选会跳过异常。")
         total = sum(a.state != "已忽略" for a in g.items)
-        label(header, f"已确认 {count} / {total}", 13, TEAL, True)
+        sent = sum(a.state == "已提交" for a in g.items)
+        done = bool(sent and sent == total)
+        status = f"已提交 {sent} 项" if done else f"已确认 {count} / {total}"
+        label(header, status, 13, TEAL, True)
+        if sent and g.day:
+            btn(header, "重新查重", lambda: self.preview(recheck=i), "link").setToolTip(
+                "只查询本群已提交项，核对是否被删除。不会自动恢复。")
         btn(header, "查看聊天", lambda: self.open_item(i), "link", "chat")
         self.group_toggle(header, i)
         warning = self.issues.get(i) or g.warning
         if warning:
             label(card, warning, 13, ORANGE, wrap=True, pad="4px 0px 8px 0px")
+        if dated:
+            self.day_summary(card, g)
+            if done:
+                _, bar = h(card, 8, (0, 4, 0, 0))
+                label(bar, "本机按日汇总，历史跟进保留原编号。", 12, MID)
+                bar.addStretch()
+                expanded = i in self.expanded_days
+                btn(bar, "收起明细" if expanded else "展开明细", lambda: self.toggle_day(i), "link")
+                if not expanded:
+                    return
         for j, item in enumerate(g.items):
             rule(card)
             _, line = h(card, 10, (0, 11, 0, 11))
@@ -365,8 +384,7 @@ class ResultsPage(BatchPage):
                     if v
                 ]
                 title = "与".join(kinds) or item.title
-            heading = label(line, "异常跟进" if item.alert_key else title, 14,
-                            ORANGE if item.alert_key else INK, True)
+            heading = label(line, title, 14, ORANGE if item.alert_key else INK, True)
             heading.setFixedWidth(132)
             heading.setToolTip(title)
             if not item.alert_key:
@@ -396,6 +414,31 @@ class ResultsPage(BatchPage):
             btn(
                 line, "对照原话", lambda n=j: self.open_item(i, n), "link"
             ).setAccessibleName(f"{g.name} {title} 对照原话")
+
+    def toggle_day(self, i):
+        self.expanded_days.symmetric_difference_update({i})
+        self.render()
+
+    def day_summary(self, card, group):
+        normal, flagged = fb.draft_summary(group.review, group.day)
+        for name, lines, tone in (("当日工单", normal, "good"), ("异常跟进", flagged, "warn")):
+            if not lines:
+                continue
+            rule(card)
+            _, section = h(card, 16, (0, 14, 0, 14))
+            badge = chip(section, name, tone)
+            section.setAlignment(badge, Qt.AlignTop)
+            _, rows = box(section, gap=8, grow=1)
+            for line in lines:
+                clock, _, text = line.partition("　")
+                _, row = h(rows, 12)
+                time = label(row, clock, 13, MID, True)
+                time.setMinimumWidth(66)
+                row.setAlignment(time, Qt.AlignTop)
+                label(row, text or line, 14, INK, wrap=True, grow=1)
+        if any(a.state in ("已确认", "待确认") for a in group.items):
+            label(card, "逐项核对　·　以上为本机草稿，提交预览只汇总已确认项。",
+                  12, MID, pad="4px 0px 8px 0px")
 
     def left(self, body, ids):
         _, bar = h(body, 5, (14, 13, 10, 8))
@@ -587,6 +630,9 @@ class ResultsPage(BatchPage):
             if not total and self.retry_checks:
                 summary = f"{len(self.retry_checks)} 个群待补导"
                 tip = "请解锁手机并打开微信，点击「批量补导」后将依次自动进群。"
+            elif not total and any(i in visible for i, _ in self.items("已提交")):
+                summary = "已提交项已保存在本机历史"
+                tip = "查看原话请展开明细。若在 CRM 删除过跟进，可点「重新查重」。"
             elif not total:
                 summary = "暂无待核对项"
                 tip = "请查看各群处理状态。"

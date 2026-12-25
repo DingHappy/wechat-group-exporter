@@ -15,7 +15,7 @@ from PIL import Image, ImageOps
 
 import crm
 from crm import CrmError
-from work_orders import alerts, health_sync as health, intake, menu_sync
+from work_orders import alerts, daily, health_sync as health, intake, menu_sync
 from work_orders.photo_review import image_bytes
 from work_orders.vitals import evidence_ids
 
@@ -26,6 +26,10 @@ MAX_PHOTOS = 6
 ALERT_STATUS = "abnormal"
 STALE = "客户、负责人、跟进或测量记录有变化，请刷新后重新选择。"
 UNCERTAIN = "尚未确认写入结果，请先刷新当天记录核对，避免重复提交。"
+
+
+class RequestConflict(CrmError):
+    """The CRM has already reserved the submitted request ID."""
 
 
 def units(text):
@@ -104,6 +108,7 @@ class Record:
     photos: tuple
     request: str
     status: str | None = None
+    deleted_at: str | None = None
 
 
 class Change(NamedTuple):
@@ -111,6 +116,8 @@ class Change(NamedTuple):
     note: str
     photos: tuple
     menu_key: str = ""
+    restore: bool = False
+    daily: bool = False
 
 
 @dataclass(frozen=True)
@@ -123,6 +130,7 @@ class Day:
     records: tuple
     vital_times: tuple = ()
     health_rows: tuple = ()
+    deleted: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -131,9 +139,12 @@ class Receipt:
     health: tuple
     added_photos: int = 0
     photo_targets: tuple = ()
+    restored: tuple = ()
 
     def summary(self):
         parts = []
+        if self.restored:
+            parts.append("已恢复原跟进 " + "、".join(f"#{rid}" for rid in self.restored))
         if self.added_photos:
             ids = "、".join(f"#{rid}" for rid in self.photo_targets)
             parts.append(f"已补传并回查 {self.added_photos} 张餐食照片　·　原跟进 {ids}")
@@ -162,6 +173,10 @@ def graphql(query, variables, *, writing=False):
         if res.status != 200:
             raise ValueError
         result = json.loads(res.read(2 ** 20))
+        if (writing and isinstance(result, dict) and result.get("errors")
+                and "crm_service_records_actor_site_user_id_request_id_key"
+                in str(result["errors"])):
+            raise RequestConflict("跟进标识已被占用，可能已有记录或记录已删除。请重新查重，勿重复提交。")
         if not isinstance(result, dict) or result.get("errors") or not isinstance(result.get("data"), dict):
             raise ValueError
         return result["data"]
@@ -193,8 +208,8 @@ def lookup(group, day, *, vital_times=(), with_status=False):
         service_group_name owner_site_user_id stage site_user{id status real_name}
       }
       records:auth_crm_service_records(where:{lead_id:{_eq:$id},service_date:{_eq:$date},
-        deleted_at:{_is_null:true},id:{_gt:$after}},limit:30,order_by:{id:asc}){
-        id actor_site_user_id actor_name_snapshot version note photos request_id %s
+        id:{_gt:$after}},limit:30,order_by:{id:asc}){
+        id actor_site_user_id actor_name_snapshot version note photos deleted_at request_id %s
       }
     }""" % ("status" if with_status else "")
     records = []
@@ -219,9 +234,11 @@ def lookup(group, day, *, vital_times=(), with_status=False):
                 after = int(r["id"])
                 records.append(Record(after, r["actor_site_user_id"], r["actor_name_snapshot"],
                                       r["version"], r["note"], photo_list(r["photos"]), r["request_id"],
-                                      r["status"] if with_status else None))
+                                      r["status"] if with_status else None, r["deleted_at"]))
+        active = tuple(r for r in reversed(records) if r.deleted_at is None)
+        removed = tuple(r for r in reversed(records) if r.deleted_at is not None)
         return Day(group, day, lead_id, owner["id"], owner["real_name"].strip()[:100],
-                   tuple(reversed(records)), tuple(vital_times), health.fetch(graphql, lead_id, vital_times))
+                   active, tuple(vital_times), health.fetch(graphql, lead_id, vital_times), removed)
     except (TypeError, ValueError, KeyError, csv.Error):
         raise CrmError("跟进记录不完整，请刷新后核对。") from None
 
@@ -258,6 +275,41 @@ def validate(day, old, addition, count, *, menu_key=""):
     if units(note) > MAX_NOTE:
         raise CrmError("备注超过 240 字，请精简本次内容或选择新建。")
     return note
+
+
+def checked_note(day, change):
+    """Check the actual write, including the full replacement shown for daily summaries."""
+    old = change.target
+    text = change.note.strip()
+    count = len(change.photos)
+    if change.restore:
+        if (not old or old not in day.deleted or not old.deleted_at or not old.request
+                or old.actor != day.owner or any(r.request == old.request for r in day.records)
+                or sum(r.request == old.request for r in day.deleted) != 1):
+            raise CrmError("已删除跟进或负责人有变化，无法恢复，请刷新。")
+    elif old and old.deleted_at is not None:
+        raise CrmError("已删除的跟进需要单独勾选「恢复并更新」。")
+    if not old:
+        key = change.menu_key or new_row(day, text, [])["request_id"]
+        for row in day.deleted:
+            if row.request == key:
+                raise CrmError(f"跟进 #{row.id} 已删除，未新建。请刷新后核对是否恢复。")
+    if not change.daily and not change.restore:
+        return validate(day, old, text, count, menu_key=change.menu_key)
+    if change.daily:
+        daily.validate(day, old, text, change.menu_key)
+    elif old.request == alerts.day_key(day):
+        if (count or change.menu_key or not alerts.is_daily(old.note)
+                or alerts.existing(day) or alerts.merged(old, text.splitlines()[1:]) != text):
+            raise CrmError("无法核对已删除的异常跟进。")
+    elif text != old.note or alerts.is_daily(text) or change.menu_key != old.request:
+        raise CrmError("恢复旧跟进必须保留原编号和原备注。")
+    if not text or units(text) > MAX_NOTE:
+        raise CrmError(f"合并后共 {units(text)}/240 字，请精简工单内容或调整勾选。")
+    total = count + (len(old.photos) if old else 0)
+    if total > MAX_PHOTOS:
+        raise CrmError(f"合并后共 {total}/6 张照片，请减少本次勾选。")
+    return text
 
 
 def jpeg(review, mid):
@@ -388,11 +440,11 @@ CREATE = """mutation NewFollowup($record:auth_crm_service_records_insert_input!)
 def new_row(day, note, photos, *, menu_key=""):
     # A second click for the same logical note must not create a second service.
     logical = json.dumps([day.group, day.lead, day.date, note], ensure_ascii=False)
-    daily = alerts.is_daily(note)
-    rid = (alerts.day_key(day) if daily
+    abnormal = alerts.is_daily(note)
+    rid = (alerts.day_key(day) if abnormal
            else menu_key or hashlib.sha256(logical.encode()).hexdigest())
     # Leave ordinary follow-ups on the database default. Keep their request hashes unchanged.
-    fields = {"status": ALERT_STATUS} if daily else {}
+    fields = {"status": ALERT_STATUS} if abnormal else {}
     body = dict(action="create", request_id=rid, service_date=day.date, note=note, photos=photos,
                 **fields)
     wire = json.dumps(dict(leadId=str(day.lead), body=body), ensure_ascii=False, separators=(",", ":"))
@@ -403,17 +455,22 @@ def new_row(day, note, photos, *, menu_key=""):
 
 def _append_vars(day, old, note, photos):
     changes = dict(photos=array(photos), updated_at=datetime.now(timezone.utc).isoformat())
+    if old.deleted_at is not None:
+        changes["deleted_at"] = None
+    if alerts.is_daily(note):
+        changes["status"] = ALERT_STATUS
     if note != old.note:
         changes["note"] = note
-        if alerts.is_daily(note):
-            changes["status"] = ALERT_STATUS
     return dict(id=old.id, lead=day.lead, owner=day.owner, date=day.date,
                 version=old.version, before=old.note, photos=array(old.photos), changes=changes)
 
 
 def _write(day, prepared, vitals):
     """Use one mutation for the entire selection. Each alias has its own variables."""
-    if len(prepared) == 1 and not vitals:
+    # Restores must use the guarded filter below even when only one row was selected.
+    guarded = any(old and (old.deleted_at or old.request == daily.day_key(day))
+                  for old, _, _, _ in prepared)
+    if len(prepared) == 1 and not vitals and not guarded:
         old, note, photos, menu_key = prepared[0]
         if old:
             variables = _append_vars(day, old, note, photos)
@@ -432,6 +489,10 @@ def _write(day, prepared, vitals):
                          service_date={"_eq": day.date}, version={"_eq": old.version},
                          crm_lead={"owner_site_user_id": {"_eq": day.owner}},
                          note={"_eq": old.note}, photos={"_eq": array(old.photos)})
+            if old.deleted_at is not None or old.request == daily.day_key(day):
+                where["request_id"] = {"_eq": old.request}
+            if old.deleted_at is not None:
+                where["deleted_at"] = {"_eq": old.deleted_at}
             definitions.extend([f"$filter{i}:auth_crm_service_records_bool_exp!",
                                 f"$changes{i}:auth_crm_service_records_set_input!"])
             variables[f"filter{i}"] = where
@@ -476,10 +537,12 @@ def write_records(review, day, operations, cache, vitals=()):
     # stricter checks to that target, never to a new order in the same batch.
     backfills = {}
     menu_keys = set()
-    for old, addition, sources, menu_key in operations:
-        note = validate(day, old, addition.strip(), len(sources), menu_key=menu_key)
+    restored = tuple(op.target.id for op in operations if op.restore and op.target)
+    for op in operations:
+        old, sources, menu_key = op.target, op.photos, op.menu_key
+        note = checked_note(day, op)
         if menu_key:
-            if not addition.strip():
+            if not op.note.strip():
                 backfills[old.id] = len(sources)
             if menu_key in menu_keys:
                 raise CrmError("同一条微信菜单只能提交一次。")
@@ -502,15 +565,16 @@ def write_records(review, day, operations, cache, vitals=()):
         mutation = fields["__schema"]["mutationType"] or {}
         if not required.issubset({f["name"] for f in mutation.get("fields", [])}):
             raise CrmError("当前 CRM 令牌没有所需写入权限，未上传图片。")
-        for old, _, sources, _ in operations:
+        for op in operations:
+            old, sources = op.target, op.photos
             if old and old.photos and sources:
                 digests = {review.data["messages"][i-1]["photo_sha256"] for i in sources}
                 digests.update(hashlib.sha256(buffers[i]).hexdigest() for i in sources)
-                check_existing(old.photos, digests, strict=old.id in backfills)
+                check_existing(old.photos, digests, strict=op.restore or op.daily or old.id in backfills)
         paths = {mid: upload(data, cache) for mid, data in buffers.items()}
-        for (_, _, sources, _), (old, note, photos, _) in zip(operations, prepared):
-            photos.extend(paths[mid] for mid in sources if paths[mid] not in photos)
-            if old and old.note == note and tuple(photos) == old.photos:
+        for op, (old, note, photos, _) in zip(operations, prepared):
+            photos.extend(paths[mid] for mid in op.photos if paths[mid] not in photos)
+            if old and not op.restore and old.note == note and tuple(photos) == old.photos:
                 raise CrmError("图片已在这条跟进中，无需重复提交。")
         if reload_day() != day:
             raise CrmError("照片已上传，" + STALE)
@@ -526,13 +590,15 @@ def write_records(review, day, operations, cache, vitals=()):
         records = {r.id: r for r in after.records}
         for rid, (old, note, photos, menu_key) in zip(ids, prepared):
             row = records[rid]
-            if (row.note != note or row.actor != day.owner or row.photos != tuple(photos)
+            revised = old and (old.id in backfills or old.id in restored
+                               or old.request == daily.day_key(day))
+            if (row.deleted_at is not None or row.note != note or row.actor != day.owner
+                    or row.photos != tuple(photos)
                     or (alerts.is_daily(note) and (
                         row.request != alerts.day_key(day) or row.status != ALERT_STATUS))
                     or (menu_key and not old and row.request != menu_key)
                     or (old and row.id != old.id)
-                    or (old and old.id in backfills and (
-                        row.request != old.request or row.version != old.version + 1))):
+                    or (revised and (row.request != old.request or row.version != old.version + 1))):
                 raise ValueError
         stored = {r.id: r for r in after.health_rows}
         if len(set(health_ids)) != len(vitals):
@@ -542,6 +608,8 @@ def write_records(review, day, operations, cache, vitals=()):
                     or any(r.id != rid and r.reading == value for r in after.health_rows)):
                 raise ValueError
         return Receipt(tuple(records[rid] for rid in ids), tuple(stored[rid] for rid in health_ids),
-                       sum(backfills.values()), tuple(backfills))
+                       sum(backfills.values()), tuple(backfills), restored)
+    except RequestConflict as exc:
+        raise CrmError(str(exc) + (" 照片已上传。" if buffers else "")) from None
     except (KeyError, TypeError, ValueError, CrmError):
         raise CrmError(UNCERTAIN + (" 照片已上传。" if buffers else "")) from None

@@ -4,7 +4,7 @@ import re
 
 from crm import CrmError
 from day_filter import message_day
-from work_orders import alerts, followup as api, health_sync as health, menu_sync
+from work_orders import alerts, daily, followup as api, health_sync as health, menu_sync
 from work_orders.photo_review import DEVICES
 from work_orders.review_store import CONFIRMED, Review
 from work_orders.vitals import from_message
@@ -24,6 +24,8 @@ class Entry:
     review_id: int | None = None
     photo_target: api.Record | None = None
     alert_key: str = ""
+    daily_line: str = ""
+    restore_target: api.Record | None = None
 
     @property
     def title(self):
@@ -92,6 +94,8 @@ def _includes_reading(day, note, text):
     wanted = set(_compact(fields, day).split(","))
     for line in note.splitlines():
         timestamp, _, values = line.removeprefix("测量　").partition("　")
+        if note.startswith(daily.HEADER + "\n") and re.fullmatch(r"\d\d:\d\d", timestamp):
+            timestamp = "微信 " + timestamp
         if (_compact(timestamp, day) == prefix
                 and wanted.issubset(_compact(values, day).split(","))):
             return True
@@ -175,7 +179,84 @@ def entries(review, day):
             seen.add(key)
         result.append(entry)
     result.extend(_alert_entries(data, day))
-    return result
+    verified = daily.verified(review, day.date)
+    clocks = order_clocks(review, day) if verified else {}
+    return [_destination_entry(review, day, e, verified, clocks) for e in result]
+
+
+def _destination_entry(review, day, entry, verified, clocks):
+    if entry.blocked:
+        return entry
+    messages = review.data["messages"]
+    if entry.kind == "工单":
+        order = review.order(entry.number)
+        if any(messages[i-1].get("export_day") not in (None, day.date)
+               for i in (*order["source_ids"], *order["context_ids"], *entry.photos)):
+            return replace(entry, blocked="工单或照片与跟进日期不符，请核对。")
+    elif entry.kind == "测量":
+        item = review.data["vital_signs"][entry.number - 1]
+        source = messages[item["source_id"] - 1]
+        if source.get("export_day") not in (None, day.date):
+            return replace(entry, blocked="测量消息与跟进日期不符，请核对。")
+    if not entry.needs_service or entry.photo_target:
+        return entry
+    if verified and entry.kind != "异常":
+        if entry.kind == "工单":
+            if entry.number not in clocks:
+                return replace(entry, blocked="工单原话与当天日期不符，请核对。")
+            menu = menu_sync.source(day, order, messages)
+            line = daily.order_line(order, clocks[entry.number], menu)
+            if menu:
+                line += daily.menu_tag(menu.key)
+        else:
+            at = health.reading(review, item, day.date).at
+            if at[:10] != day.date or not _same_day(source, day):
+                return replace(entry, blocked="实测或消息日期与当天不同，请核对日期。")
+            line = entry.note
+        entry = replace(entry, daily_line=line)
+        try:
+            current = daily.target(day)
+        except CrmError as exc:
+            return replace(entry, blocked=str(exc))
+        if current and not current.deleted_at and line in current.note.splitlines():
+            return replace(entry, blocked=f"当日工单 #{current.id} 已有")
+    if not day.deleted:
+        return entry
+    return _deleted_entry(review, day, entry)
+
+
+def _deleted_entry(review, day, entry):
+    """A tombstone is never a normal append or a photo backfill target."""
+    if entry.kind == "异常":
+        hits = [row for row in day.deleted if row.request == alerts.day_key(day)]
+    else:
+        key = entry.menu_key or api.new_row(day, entry.note, [])["request_id"]
+        removed = replace(day, records=day.deleted)
+        if entry.menu_key:
+            hits = list(menu_sync.originals(removed, key))
+            if not hits:
+                menu = menu_sync.source(day, review.order(entry.number), review.data["messages"])
+                text = api.summary(review, entry.number)
+                legacy, possible = menu_sync.match(
+                    removed, menu, text, api.new_row(day, text, [])["request_id"])
+                if legacy or possible:
+                    return replace(entry, blocked=f"旧跟进 #{legacy or possible} 已删除，"
+                                                  "无法唯一核对菜单来源，已跳过。")
+        else:
+            hits = [r for r in day.deleted if not alerts.is_daily(r.note) and (
+                r.request == key or entry.note == r.note
+                or (entry.kind == "测量" and _includes_reading(day, r.note, entry.note)))]
+        if entry.daily_line and not hits:
+            hits = [row for row in day.deleted if row.request == daily.day_key(day)]
+    if not hits:
+        return entry
+    old = hits[0]
+    if (len(hits) != 1 or old.actor != day.owner or not old.request or not old.deleted_at
+            or any(r.request == old.request for r in day.records)
+            or (entry.kind == "异常") != alerts.is_daily(old.note)):
+        return replace(entry, blocked="已删除跟进不唯一或负责人、类型不符，请人工核对。")
+    return replace(entry, restore_target=old,
+                   hint=f"跟进 #{old.id} 已删除，默认跳过。勾选将恢复整条原备注和 {len(old.photos)} 张原照片。")
 
 
 def _alert_entries(data, day):
@@ -207,7 +288,13 @@ def preview_cards(review, day):
     cards = []
     for entry in entries(review, day):
         photos = entry.photos
-        if entry.photo_target:
+        if entry.restore_target and photos:
+            try:
+                photos = api.missing_photos(review, entry.restore_target, photos)
+            except CrmError:
+                photos = ()
+                entry = replace(entry, blocked="无法核对已删除跟进的照片，请刷新后再试。")
+        elif entry.photo_target:
             try:
                 photos = api.missing_photos(review, entry.photo_target, photos)
                 reason = "" if photos else "餐食照片已齐全，无需补传"
@@ -263,6 +350,7 @@ def _measurement_entry(review, day, item, number):
 def appendable(day):
     """Measurements and previously mixed records cannot receive order updates."""
     return tuple(r for r in day.records if r.actor == day.owner and not alerts.is_daily(r.note)
+                 and r.request != daily.day_key(day)
                  and r.request != alerts.day_key(day) and not from_message(r.note)
                  and not re.search(r"(?:血压|心率|脉搏|体温)\s*[:：]?\s*\d", r.note))
 
@@ -270,6 +358,9 @@ def appendable(day):
 def _can_backfill(day, row, menu):
     # A photo-only repair on our own keyed, joined menu must keep the full note.
     return row in appendable(day) or (
+        row.actor == day.owner and row.request == daily.day_key(day)
+        and daily.tagged(row.note, menu.key)
+    ) or (
         row.actor == day.owner and row.request == menu.key
         and row.note.startswith(f"微信菜单 {menu.clock}　") and "\n测量　" in row.note
     )
@@ -279,6 +370,12 @@ def validate(day, selection):
     entry, photos, old = selection.entry, selection.photos, selection.target
     if entry.blocked:
         raise CrmError(entry.blocked)
+    if entry.restore_target:
+        if (old != entry.restore_target or old not in day.deleted or not old.deleted_at
+                or old.actor != day.owner or selection.join_order is not None
+                or not set(photos).issubset(entry.photos) or len(set(photos)) != len(photos)):
+            raise CrmError("请明确勾选恢复匹配的原跟进，或跳过此项。")
+        return
     if entry.kind == "异常":
         if (not entry.alert_key or old or photos or entry.vital or selection.join_order is not None
                 or entry.menu_key or not entry.needs_service):
@@ -305,6 +402,8 @@ def validate(day, selection):
         return
     if old and entry.review_id:
         raise CrmError("旧跟进无法核对时间，请核对后单独新建。")
+    if entry.daily_line and not old and selection.join_order is None:
+        return
     return api.validate(day, old, selection.addition, len(photos), menu_key=entry.menu_key)
 
 
@@ -381,6 +480,68 @@ def _joined_note(day, members):
     return "\n".join(lines)
 
 
+def _add_reading(values, date, note):
+    when, _, fields = note.partition("　")
+    if when.startswith("微信 "):
+        try:
+            when = health.source_time(date, when[3:])[11:16]
+        except (ValueError, OverflowError):
+            pass  # A local, not-yet-confirmed item can still need a manual time.
+    values.setdefault(when, []).append(fields.replace(" ", ""))
+
+
+def _timed_lines(lines, values):
+    readings = [when + "　" + "，".join(fields) for when, fields in values.items()]
+    return sorted([*lines, *readings], key=daily.sort_key)
+
+
+def draft_summary(review, date):
+    """Show local evidence only. The server preview independently plans confirmed items."""
+    data = review.data
+    day = api.Day(data["customer_name"], date, 0, 0, "", ())
+    clocks = order_clocks(review, day)
+    lines, values = [], {}
+    for order in data["orders"]:
+        if order["index"] in clocks:
+            menu = menu_sync.source(day, order, data["messages"])
+            lines.append(daily.order_line(order, clocks[order["index"]], menu))
+    for item in data.get("vital_signs", ()):
+        msg = data["messages"][item["source_id"] - 1]
+        if _same_day(msg, day) and (not item.get("measured_at")
+                                   or health.instant(item["measured_at"])[:10] == date):
+            _add_reading(values, date, api.measurement(review, item))
+    flagged = [a.line for a in alerts.find(data)
+               if data.get("alert_checks", {}).get(a.key) != "已忽略"
+               and a.applies(day, data["messages"][a.source - 1])]
+    return _timed_lines(lines, values), sorted(flagged, key=daily.sort_key)
+
+
+def _daily_group(day, choices):
+    old = daily.target(day)
+    restoring = bool(old and old.deleted_at)
+    lines, values = [], {}
+    for choice in choices:
+        e = choice.entry
+        if e.photo_target:
+            if choice.target != old:
+                raise CrmError("补传目标与当日工单不一致，请刷新。")
+            continue
+        if restoring and e.restore_target != old:
+            raise CrmError("当日工单已删除，请先核对恢复选项。")
+        if restoring and ((e.menu_key and daily.tagged(old.note, e.menu_key))
+                          or (e.kind == "测量" and _includes_reading(day, old.note, e.note))):
+            continue
+        if e.kind == "工单":
+            lines.append(e.daily_line)
+        else:
+            _add_reading(values, day.date, e.note)
+    note = daily.merge(old, _timed_lines(lines, values))
+    photos = tuple(dict.fromkeys(mid for choice in choices for mid in choice.photos))
+    change = api.Change(old, note, photos, daily.day_key(day), restore=restoring, daily=True)
+    api.checked_note(day, change)
+    return Followup(change, tuple(c.entry for c in choices))
+
+
 def plan(review, day, choices):
     """Shared by both previews and recomputed on the frozen review before writing."""
     if review.data["customer_name"] != day.group:
@@ -389,10 +550,21 @@ def plan(review, day, choices):
     groups = {}
     available = set()
     seen = set()
+    daily_choices, legacy, restores = [], [], {}
+    daily_key = daily.day_key(day)
     for choice in choices:
         validate(day, choice)
-        if not choice.entry.needs_service:
+        entry = choice.entry
+        if not entry.needs_service or entry.kind == "异常":
             continue
+        if entry.restore_target and entry.restore_target.request != daily_key:
+            restores.setdefault(entry.restore_target, []).append(choice)
+            continue
+        if (entry.daily_line and choice.join_order is None and (not choice.target or entry.restore_target)
+                or entry.photo_target and entry.photo_target.request == daily_key):
+            daily_choices.append(choice)
+            continue
+        legacy.append(choice)
         if choice.identity in seen:
             raise CrmError("内容或追加目标重复，请取消一项或选择新建。")
         seen.add(choice.identity)
@@ -402,12 +574,26 @@ def plan(review, day, choices):
             if n in clocks and not choice.target:
                 available.add(n)
     health.validate_pending(day.vital_times, day.health_rows, pending(choices))
-    for choice in choices:
+    for choice in legacy:
         if choice.entry.kind == "测量" and choice.entry.needs_service:
             key = _destination(review, day, choice, clocks, available)
             groups.setdefault(key, []).append(choice)
 
     result = []
+    if daily_choices:
+        if all(c.entry.photo_target for c in daily_choices):
+            old = daily_choices[0].target
+            photos = tuple(dict.fromkeys(mid for c in daily_choices for mid in c.photos))
+            change = api.Change(old, "", photos, daily_choices[0].entry.menu_key)
+            api.checked_note(day, change)
+            result.append(Followup(change, tuple(c.entry for c in daily_choices)))
+        else:
+            result.append(_daily_group(day, daily_choices))
+    for old, members in restores.items():
+        photos = tuple(dict.fromkeys(mid for s in members for mid in s.photos))
+        change = api.Change(old, old.note, photos, old.request, restore=True)
+        api.checked_note(day, change)
+        result.append(Followup(change, tuple(s.entry for s in members)))
     for members in groups.values():
         first = members[0]
         photos = tuple(mid for s in members for mid in s.photos)
@@ -424,10 +610,12 @@ def plan(review, day, choices):
     selected = tuple(s.entry for s in choices if s.entry.kind == "异常")
     if selected:
         records = alerts.existing(day)
-        old = records[0] if len(records) == 1 else None
+        restore = selected[0].restore_target
+        old = restore or (records[0] if len(records) == 1 else None)
         note = alerts.merged(old, [e.note for e in selected])
-        api.validate(day, old, note, 0)
-        result.append(Followup(api.Change(old, note, ()), selected))
+        change = api.Change(old, note, (), restore=bool(restore))
+        api.checked_note(day, change)
+        result.append(Followup(change, selected))
     return result
 
 

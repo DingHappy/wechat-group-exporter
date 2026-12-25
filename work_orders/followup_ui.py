@@ -21,11 +21,16 @@ class EntryCard:
         self.view, box = frame("order", (14, 12, 14, 12), 8)
         top = row(box)
         self.check = QCheckBox(entry.title)
-        selected = not entry.blocked and not entry.review_id
+        selected = not (entry.blocked or entry.review_id or entry.restore_target)
         self.check.setChecked(selected and (not prefer_photos or bool(entry.photo_target)))
         self.check.setEnabled(not entry.blocked)
         top.addWidget(self.check)
-        if entry.blocked:
+        if entry.restore_target and not entry.blocked:
+            self.check.setText(f"恢复并更新 #{entry.restore_target.id}　·　{entry.title}")
+            self.badge = label("已删除，默认跳过", "pending")
+            top.addWidget(self.badge)
+            top.addStretch()
+        elif entry.blocked:
             self.badge = label(entry.blocked, "count", True)
             top.addWidget(self.badge, 1)
         else:
@@ -37,8 +42,10 @@ class EntryCard:
         self.target.setAccessibleName(entry.title + "提交方式")
         self.target.setMinimumWidth(142)
         self.target.setMaximumWidth(220)
-        self.target.addItem("新建工单跟进")
-        if entry.photo_target:
+        self.target.addItem("汇总到当日工单" if entry.daily_line else "新建工单跟进")
+        if entry.restore_target:
+            self.target.hide()
+        elif entry.photo_target:
             self.target.hide()
             top.addWidget(label(f"仅补传至跟进 #{entry.photo_target.id}", "type"))
         elif entry.kind == "工单" and targets and not (entry.blocked or entry.review_id):
@@ -47,19 +54,24 @@ class EntryCard:
             top.addWidget(self.target)
         elif entry.kind == "测量" and entry.needs_service and not entry.blocked:
             self.target.clear()
-            self.target.addItem("自动匹配", None)
+            self.target.addItem("汇总到当日工单" if entry.daily_line else "自动匹配", None)
             self.target.addItem("单独跟进", 0)
             for number, clock in orders:
                 self.target.addItem(f"合并至工单 {number:02d}　{clock}", number)
-            self.target.setToolTip("优先匹配同一微信时间的工单。只有一张同日工单时可跨时段合并。")
+            self.target.setToolTip("同一客户当天的测量默认并入当日工单，健康表仍逐次保存。"
+                                   if entry.daily_line else "优先匹配同一微信时间的工单。")
             top.addWidget(self.target)
         else:
             self.target.hide()
             if not entry.blocked:
-                action = {"工单": "新建工单跟进", "测量": "仅补血压表"}[entry.kind]
+                action = {"工单": self.target.itemText(0), "测量": "仅补血压表"}[entry.kind]
                 top.addWidget(label(action, "type"))
         divider(box)
         text = entry.note.splitlines()[0] if entry.photo_target else entry.note
+        if entry.restore_target:
+            old = entry.restore_target
+            current = "" if text == old.note else f"\n本次识别\n{text}"
+            text = f"原跟进 #{old.id}\n{old.note}{current}"
         self.body = label(text, "body", True)
         self.original = self.body.text()
         box.addWidget(self.body)
@@ -74,10 +86,12 @@ class EntryCard:
             view = picture_button(dialog, mid)
             view.setStyleSheet(f"min-height: {max(26, view.iconSize().height()+4)}px;")
             line.addWidget(view)
-            action = "补传照片" if entry.photo_target else "随记录上传"
+            action = ("恢复时补传" if entry.restore_target
+                      else "补传照片" if entry.photo_target else "随记录上传")
             selected = QCheckBox(action if view.isEnabled() else "本机原图不可用")
             selected.setAccessibleName(f"{entry.title} 上传消息 {mid:02d} 的图片")
-            selected.setChecked(view.isEnabled() and not entry.blocked and not entry.review_id)
+            selected.setChecked(view.isEnabled() and not (
+                entry.blocked or entry.review_id or entry.restore_target))
             selected.setVisible(not entry.blocked)
             self.images.append((mid, selected, view.isEnabled()))
             line.addWidget(selected)
@@ -94,6 +108,8 @@ class EntryCard:
         if not enabled:
             return None
         photos = tuple(mid for mid, check, available in self.images if available and check.isChecked())
+        if self.entry.restore_target:
+            return batch.Selection(self.entry, photos, self.entry.restore_target)
         if self.entry.kind == "测量":
             return batch.Selection(self.entry, photos, join_order=self.target.currentData())
         idx = self.target.currentIndex()
@@ -107,10 +123,10 @@ class AlertChoice:
         self.entry, self.body, self.association = entry, body, association
         self.original = "未勾选可提交的异常。"
         line = row(layout)
-        self.check = QCheckBox(entry.hint)
+        self.check = QCheckBox(f"恢复并更新 #{entry.restore_target.id}" if entry.restore_target else entry.hint)
         self.check.setAccessibleName(entry.title + " " + entry.note)
         self.check.setEnabled(not entry.blocked)
-        self.check.setChecked(not entry.blocked and not prefer_photos)
+        self.check.setChecked(not (entry.blocked or entry.restore_target or prefer_photos))
         line.addWidget(self.check)
         line.addWidget(label(entry.note, "small", True), 1)
         if entry.blocked:
@@ -119,7 +135,7 @@ class AlertChoice:
 
     def selection(self):
         if self.check.isChecked() and not self.entry.blocked:
-            return batch.Selection(self.entry, ())
+            return batch.Selection(self.entry, (), self.entry.restore_target)
         return None
 
 
@@ -140,6 +156,8 @@ def build_cards(dialog, layout, day, entries, *, prefer_photos=False):
                 line.addWidget(association)
                 body = label("", "body", True)
                 alert_box.addWidget(body)
+                if entry.restore_target:
+                    alert_box.addWidget(label(entry.hint + "\n" + entry.restore_target.note, "bad", True))
                 divider(alert_box)
                 alert_box.addWidget(label("勾选要汇总的消息，照片仅供本机核对", "small"))
             card = AlertChoice(dialog, entry, alert_box, body, association, prefer_photos)
@@ -153,7 +171,7 @@ def build_cards(dialog, layout, day, entries, *, prefer_photos=False):
 def order_options(review, day, entries):
     clocks = batch.order_clocks(review, day)
     return [(e.number, clocks[e.number]) for e, _ in entries if e.kind == "工单"
-            and e.number in clocks and not e.blocked and not e.photo_target]
+            and e.number in clocks and not (e.blocked or e.photo_target or e.restore_target or e.daily_line)]
 
 
 def preview_plan(review, day, cards, choices):
@@ -166,7 +184,24 @@ def preview_plan(review, day, cards, choices):
     for group in plan:
         first, *others = group.members
         card = by_entry[first]
-        if first.kind == "异常":
+        if group.change.daily or group.change.restore:
+            change = group.change
+            old = change.target
+            action = "新建 1 条跟进"
+            if old:
+                action = ("恢复并更新" if change.restore else "补充至") + f" #{old.id}"
+            photos = len(change.photos) + (len(old.photos) if old else 0)
+            card.body.setText(change.note)
+            card.body.setToolTip("菜单末尾的来源编号用于查重和补传原图。" if change.daily else "")
+            card.association.setText(f"{action}　·　{service.units(change.note)}/240 字　·　照片 {photos}/6")
+            card.association.show()
+            for entry in others:
+                member = by_entry[entry]
+                if member.association is not card.association:
+                    member.association.setText("汇总到上方当日工单，不另建跟进" if change.daily
+                                               else f"一并恢复至 #{old.id}")
+                    member.association.show()
+        elif first.kind == "异常":
             card.body.setText(group.change.note)
             target = group.change.target
             label_text = f"补充至 #{target.id}" if target else "单独新建 1 条跟进"
@@ -264,7 +299,7 @@ class FollowupDialog(QDialog):
         flagged = batch.alert_count(self.review)
         line.addWidget(label(f"工单 {orders}　测量 {readings}　异常 {flagged}", "counter"))
         line.addStretch()
-        line.addWidget(label("异常单独汇总" if flagged else "测量可合并至工单", "type"))
+        line.addWidget(label("异常单独汇总" if flagged else "当日工单按客户汇总", "type"))
         self.options = ScrollList(10)
         content.addWidget(self.options, 1)
         self.notice = label("", "small", True)
@@ -387,15 +422,18 @@ class FollowupDialog(QDialog):
             self.commit.setText(f"确认补传 {images} 张照片")
             self.commit.setEnabled(not self.busy)
             return
-        edits = sum(group.change.target is not None for group in plan)
-        creates = len(plan) - edits
+        restores = sum(group.change.restore for group in plan)
+        creates = sum(group.change.target is None for group in plan)
+        edits = len(plan) - creates - restores
         actions = [f"新建跟进 {creates} 条"]
         if edits:
             actions.append(f"追加跟进 {edits} 条")
+        if restores:
+            actions.append(f"恢复并更新 {restores} 条")
         actions.extend((f"新增血压表记录 {len(vitals)} 条", f"照片 {images} 张"))
         self.status.setText("　·　".join(actions))
         unit = "项" if any(len(g.members) > 1 for g in plan) else "条"
-        self.commit.setText(f"确认提交 {len(choices)} {unit}")
+        self.commit.setText(f"确认恢复并提交 {len(choices)} {unit}" if restores else f"确认提交 {len(choices)} {unit}")
         self.commit.setEnabled(not self.busy)
 
     def send(self):
@@ -409,7 +447,7 @@ class FollowupDialog(QDialog):
                                      lambda: batch.submit(self.review, self.day, choices, self.cache))
         except crm.CrmError as exc:
             self.busy = False
-            if service.UNCERTAIN in str(exc) or service.STALE in str(exc):
+            if service.UNCERTAIN in str(exc) or service.STALE in str(exc) or "重新查重" in str(exc):
                 self.invalidate()
             else:
                 self.update_state()
