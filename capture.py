@@ -328,7 +328,8 @@ def collect(phone, name, limit, folder, pages, stop, tell, *, day_filter=None, p
             # A later swipe can reveal the time for a photo that is already
             # offscreen. Stage it now, and filter by the final day boundary.
             visible = day_filter.crop(image, day_filter.distance) if ended else image
-            photos.visit(visible, shift)
+            overlap = day_filter.overlap if ended else None
+            photos.visit(visible, shift, linked=overlap.linked_photos if overlap else ())
         if ended:
             if day_filter.overlap:
                 tell("已核对上次导出末尾，停止向前翻页")

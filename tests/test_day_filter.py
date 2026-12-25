@@ -313,18 +313,23 @@ class DayExportTests(unittest.TestCase):
         self.assertTrue(row.get("photo"))
 
     def test_half_width_photo_backfills_even_with_no_new_messages(self):
-        self.check_resized_photo_backfill(579, 488)
+        from test_chat_photos import resized_scene
+        self.check_photo_backfill(*resized_scene(579, 488))
 
     def test_tall_photo_backfills_even_with_no_new_messages(self):
-        self.check_resized_photo_backfill(450, 1320)
+        from test_chat_photos import resized_scene
+        self.check_photo_backfill(*resized_scene(450, 1320))
 
-    def check_resized_photo_backfill(self, width, height):
+    def test_large_display_backfills_even_with_no_new_messages(self):
+        from test_chat_photos import pale_scene
+        self.check_photo_backfill(*pale_scene(large_display=True))
+
+    def check_photo_backfill(self, image, box):
         from chat_history import exports
-        from test_chat_photos import resized_scene, photo_bytes
+        from test_chat_photos import photo_bytes
         from work_orders.intake import read_transcript
 
         self.phone.screen_size = (1080, 1920)
-        image, box = resized_scene(width, height)
         mark(image, 80, older=True)
         mark(image, 220)
         with patch("chat_photos.photo_box", return_value=None):
@@ -370,6 +375,36 @@ class DayExportTests(unittest.TestCase):
         rows = read_transcript(recent)[1]
         self.assertEqual([(recent.parent / "图片" / "聊天图片" / row["photo"]).read_bytes()
                           for row in rows], data)
+
+    def test_backfill_only_taps_the_missing_photo_among_verified_messages(self):
+        from chat_history import exports
+        from test_chat_photos import pale_scene, photo_bytes
+        from work_orders.intake import read_transcript
+
+        self.phone.screen_size = (1080, 1920)
+        image, box = pale_scene(large_display=True)
+        second, _ = pale_scene(narrow=True)
+        image.paste(second.crop((0, 720, CHAT_WIDTH, 1390)), (0, 1440))
+        mark(image, 80, older=True)
+        mark(image, 220)
+        missing = photo_bytes(image.crop(box))
+        existing = photo_bytes(second.crop(box))
+        with patch("chat_photos.download", side_effect=[None, (existing, "jpg")]):
+            self.assertIn("saved", self.update_day(image, photos=True))
+        old = exports(self.root)[0][0][1]
+        image.paste("#ededed", (0, CHAT_TOP, CHAT_WIDTH, CHAT_TOP + 140))
+        with patch("chat_photos.download", return_value=(missing, "jpg")) as fetch:
+            self.assertIn("saved", self.update_day(image, photos=True))
+            fetch.assert_called_once()
+            self.assertEqual(fetch.call_args.args[1], box)
+            self.assertIn("duplicate", self.update_day(image, photos=True))
+            fetch.assert_called_once()
+        recent = exports(self.root)[0][0][1]
+        self.assertNotEqual(recent, old)
+        self.assertFalse(read_transcript(old)[1][0].get("photo"))
+        rows = read_transcript(recent)[1]
+        self.assertEqual([(recent.parent / "图片" / "聊天图片" / row["photo"]).read_bytes()
+                          for row in rows], [missing, existing])
 
     def test_midnight_during_capture_fails_closed(self):
         self.phone.local_date.side_effect = [DAY, date(2026, 1, 2)]

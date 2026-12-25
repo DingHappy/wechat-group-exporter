@@ -148,10 +148,13 @@ class HistoryTail:
             if (marker.side != "center" or abs(marker.position - position) > 2
                     or not _same_crop(self.rows[-1].divider, marker.pixels)):
                 return None
+            linked = set()
             for row in self.rows[self.start:]:
                 last = next(blocks)
                 if last.edge or not _same_crop(row.screen, last.pixels):
                     return None
+                if row.photo:
+                    linked.add(last.position)
             if self.download_photos:
                 # A previous run may have saved only screenshots. Leave those
                 # messages available for download, even if no text was added.
@@ -159,7 +162,8 @@ class HistoryTail:
                     if _missing_photo(row, screen_size):
                         if i < self.start:
                             return None
-                        return Overlap(position, None, False, len(self.rows) - self.start)
+                        return Overlap(position, None, False, replayed=len(self.rows) - self.start,
+                                       linked_photos=frozenset(linked))
             gap = (marker.position + len(marker.pixels), last.position + len(last.pixels))
             return Overlap(position, gap, next(blocks, None) is None)
         except (StopIteration, ValueError, OSError, Image.DecompressionBombError):
@@ -173,6 +177,9 @@ class Overlap:
     skip: tuple[int, int] | None
     unchanged: bool
     replayed: int = 0
+    # Only after verifying the complete tail. Keep these messages for alignment
+    # but do not save their originals to the phone album a second time.
+    linked_photos: frozenset[int] = frozenset()
 
 
 def history_tail(path, group, scope, download_photos):

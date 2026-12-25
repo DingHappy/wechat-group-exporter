@@ -124,19 +124,28 @@ def _ordinary_thumbnail(tile, screen_size):
             and 315 <= max(w, h) <= SIZE[0] * .6)
 
 
-def _light_photo(tile, patch, changes):
-    """Distinguish pale objects on white from a white text bubble or a flat card."""
-    if (patch.min(axis=2) > 215).mean() < .50 or (changes > 6).mean() < .05:
-        return False
-    # A shaded object has many gradual transitions, even around a small display.
-    if ((changes > 0) & (changes < 13)).mean() < .10:
-        return False
+def _photo_texture(changes):
+    return (changes > 6).mean() >= .10 and (changes == 0).mean() <= .55
+
+
+def _outlined_photo(tile, patch, changes):
+    """Check a faint thumbnail against its frame and the texture inside it."""
     # WeChat draws a thin darker outline with rounded corners around photos.
     # Require both vertical edges and the actual chat background at the corners.
     for edge in (tile, tile[:, ::-1]):
         if (edge[10:-10, :3].max(axis=2).min(axis=1) < 230).mean() < .80:
             return False
-    return _rounded_photo(tile)
+    if (patch.min(axis=2) > 215).mean() >= .50:
+        # Preserve the gentler texture test for mostly white instruments.
+        return (changes > 6).mean() >= .05 and ((changes > 0) & (changes < 13)).mean() >= .10
+
+    # A large grey display can cover most of a pale instrument. Require both
+    # detail and gradual shading along both axes to reject text and flat cards.
+    vertical = np.abs(np.diff(patch, axis=0)).max(axis=2)
+    for delta in (changes, vertical):
+        if not _photo_texture(delta) or ((delta > 0) & (delta < 13)).mean() < .20:
+            return False
+    return True
 
 
 def photo_box(block, side, screen_size=None):
@@ -157,7 +166,7 @@ def photo_box(block, side, screen_size=None):
         # Keep accepting ordinary thumbnails whose corners were lost in
         # resampling. For other shapes require all four WeChat corners so
         # expanding the search doesn't turn rectangular cards into tap targets.
-        if not _rounded_photo(tile) and not _ordinary_thumbnail(tile, screen_size):
+        if not _rounded_photo(tile) and (tolerance == 2 or not _ordinary_thumbnail(tile, screen_size)):
             continue
         patch = tile[::3, ::3].astype(np.int16)
         if patch.std() < 19:
@@ -165,9 +174,9 @@ def photo_box(block, side, screen_size=None):
         changes = np.abs(np.diff(patch, axis=1)).max(axis=2)
         if tolerance == 8:
             if ((np.abs(patch - 237).max(axis=2) <= 8).mean() <= .09
-                    and (changes > 6).mean() >= .10 and (changes == 0).mean() <= .55):
+                    and _photo_texture(changes)):
                 return bounds
-        elif _light_photo(tile, patch, changes):
+        elif _outlined_photo(tile, patch, changes):
             return bounds
     return None
 
@@ -404,7 +413,7 @@ class PhotoCollector:
     def _attempted(self, position):
         return any(position + d in self.attempts for d in range(-4, 5))
 
-    def visit(self, image, shift=0):
+    def visit(self, image, shift=0, *, linked=()):
         self.distance += shift
         if image is None:
             return
@@ -414,7 +423,7 @@ class PhotoCollector:
             if not start or end + CHAT_BOX[1] >= bottom - 2:
                 continue
             position = start - self.distance
-            if self._attempted(position):
+            if position in linked or self._attempted(position):
                 continue
             box = photo_box(pixels[start:end], side, getattr(self.phone, "screen_size", None))
             if not box:

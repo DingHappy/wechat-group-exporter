@@ -54,8 +54,8 @@ def resized_scene(width=579, height=488, *, right=False, rounded=True, start=720
     return frame, (x, y, x + width, y + height)
 
 
-def pale_scene(*, narrow=False, right=False, outline=True, rounded=True):
-    """A synthetic light instrument with a small screen on a white background."""
+def pale_scene(*, narrow=False, right=False, outline=True, rounded=True, large_display=False):
+    """A synthetic instrument whose housing can blend into the chat background."""
     frame = Image.new("RGB", SIZE, "#ededed")
     start = 720
     x, y = (540, start) if right else (182, start + 68)
@@ -64,7 +64,15 @@ def pale_scene(*, narrow=False, right=False, outline=True, rounded=True):
     box = (x, y, x + 434, y + 602)
     draw = ImageDraw.Draw(frame)
     draw.rounded_rectangle((x, y, x + 433, y + 601), radius=15 if rounded else 0,
-                           fill="#f6f6f6", outline="#cecece" if outline else None, width=2)
+                           fill="#f2f2f2" if large_display else "#f6f6f6",
+                           outline="#cecece" if outline else None, width=2)
+    if large_display:
+        # The grey LCD covers 57% of the thumbnail. The rest is only five
+        # levels brighter than the chat, so only the outer outline is reliable.
+        display = np.random.default_rng(20).integers(150, 175, (430, 346), dtype=np.uint8)
+        frame.paste(Image.fromarray(display), (x + 44, y + 86))
+        draw.text((x + 97, y + 146), "120\n 80", fill="black", font_size=91)
+        return frame, box
     # Large patches have almost the same shade as the chat background.
     half = 68 if narrow else 174
     for dx in range(-half, half):
@@ -326,6 +334,28 @@ class ChatPhotoTests(unittest.TestCase):
             self.photos.visit(frame)
             fetch.assert_called_once()
             self.assertEqual(fetch.call_args.args[1], box)
+
+    def test_large_grey_display_requires_photo_outline_and_two_way_texture(self):
+        self.phone.screen_size = (1080, 1920)
+        with patch("chat_photos.download", return_value=None) as fetch:
+            for kw in ({"outline": False}, {"rounded": False}):
+                self.photos.visit(pale_scene(large_display=True, **kw)[0])
+            frame, box = pale_scene(large_display=True)
+            x, y, r, _ = box
+            # A card with horizontal colour variation but no vertical shading.
+            card = frame.copy()
+            line = frame.crop((x + 44, y + 86, r - 44, y + 87))
+            card.paste(line.resize((line.width, 430)), (x + 44, y + 86))
+            self.photos.visit(card)
+            fetch.assert_not_called()
+            for right in (False, True):
+                frame, box = pale_scene(large_display=True, right=right)
+                photos = PhotoCollector(self.phone, self.root, self.notify)
+                photos.visit(frame)
+                photos.visit(frame)
+                fetch.assert_called_once()
+                self.assertEqual(fetch.call_args.args[1], box)
+                fetch.reset_mock()
 
     def test_changed_thumbnail_does_not_tap(self):
         self.phone.frame.return_value = scene(seed=12)[0]
