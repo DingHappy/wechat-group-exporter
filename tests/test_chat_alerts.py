@@ -213,7 +213,7 @@ class ChatAlertsTest(TestCase):
         note = group.change.note
         self.assertEqual(note, "【群聊异常跟进】\n07:35　身体不适　老人头晕\n"
                          "13:05　餐食反馈　菜不好吃\n14:10　睡眠问题　睡眠差")
-        rec = api.Record(7, 23, "示例", 1, note, (), alerts.day_key(self.day))
+        rec = api.Record(7, 23, "示例", 1, note, (), alerts.day_key(self.day), "abnormal")
         after = replace(self.day, records=(rec,))
         with patch.object(api, "lookup", side_effect=[self.day, after]), \
                 patch.object(api, "graphql", return_value={"write":{"id":7}}) as graph, \
@@ -223,6 +223,7 @@ class ChatAlertsTest(TestCase):
         self.assertFalse(sent.health)
         upload.assert_not_called()
         self.assertEqual(graph.call_args.args[1]["record"]["request_id"], rec.request)
+        self.assertEqual(graph.call_args.args[1]["record"]["status"], "abnormal")
         self.assertTrue(all(e.blocked for e in fb.entries(r, after)))
         self.assertFalse(fb.appendable(after))
         again = self.review([("上午7:35", "老人头晕"), ("09:20", "午餐送错了")])
@@ -237,6 +238,53 @@ class ChatAlertsTest(TestCase):
         self.assertEqual(updated.services[0].id, 7)
         self.assertNotIn("insert_", graph.call_args.args[0])
         self.assertEqual(graph.call_args.args[1]["before"], rec.note)
+        self.assertEqual(graph.call_args.args[1]["changes"]["status"], "abnormal")
+
+    def test_mixed_batch_marks_only_daily_alerts_and_preserves_other_statuses(self):
+        day = self.day
+        normal = api.Record(5, 23, "示例", 2, "工单", (), "order", "normal")
+        # An alert created before the migration can still have the database default.
+        old = replace(normal, id=6, note=alerts.HEADER + "\n08:00　睡眠问题　睡不好",
+                      request=alerts.day_key(day))
+        note = alerts.merged(old, ["09:20　血压提醒　血压140/85（高压≥140）"])
+        for target in (None, old):
+            with self.subTest(append=bool(target)):
+                prepared = [(None, "测量　血压140/85", [], ""),
+                            (normal, normal.note + "\n补充工单", [], ""),
+                            (target, note, [], "")]
+                result = {"row0": {"id": 7}, "row1": {"returning": [{"id": 5}]},
+                          "row2": {"returning": [{"id": 6}]} if target else {"id": 6}}
+                with patch.object(api, "graphql", return_value=result) as graph:
+                    self.assertEqual(api._write(day, prepared, ()), ([7, 5, 6], []))
+                args = graph.call_args.args[1]
+                self.assertNotIn("status", args["entry0"])
+                self.assertNotIn("status", args["changes1"])
+                self.assertEqual(args["changes2" if target else "entry2"]["status"], "abnormal")
+        photo_update = api._append_vars(day, normal, normal.note, ["image.jpg"])
+        self.assertNotIn("status", photo_update["changes"])
+
+    def test_alert_status_must_be_verified_on_readback(self):
+        r = self.review([("09:20", "血压140/85")])
+        choices = self.confirm(r)
+        note = fb.plan(r, self.day, choices)[0].change.note
+        lead = dict(service_group_name=self.day.group, owner_site_user_id=23, stage="active",
+                    site_user=dict(id=23, status="active", real_name="示例"))
+        empty = dict(lead=[lead], records=[])
+        row = dict(id=7, actor_site_user_id=23, actor_name_snapshot="示例", version=1,
+                   note=note, photos=[], request_id=alerts.day_key(self.day))
+        for status in ("abnormal", "normal", None):
+            record = dict(row, status=status) if status else row
+            replies = [empty, {"write": {"id": 7}}, dict(lead=[lead], records=[record]), empty]
+            with (self.subTest(status=status), patch.object(crm, "lookup", return_value=99),
+                  patch.object(api, "graphql", side_effect=replies) as graph):
+                if status == "abnormal":
+                    sent = fb.submit(r, self.day, choices, {})
+                    self.assertEqual(sent.services[0].status, "abnormal")
+                else:
+                    with self.assertRaisesRegex(crm.CrmError, api.UNCERTAIN):
+                        fb.submit(r, self.day, choices, {})
+                self.assertIn("request_id status", graph.call_args_list[2].args[0])
+                self.assertEqual(sum(bool(c.kwargs.get("writing")) for c in graph.call_args_list), 1)
 
     def test_guards_foreign_dates_oversize_and_unrelated_notes(self):
         r = self.review([("08:30", "忘记吃药")])

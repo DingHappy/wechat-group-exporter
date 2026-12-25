@@ -23,6 +23,7 @@ BJ = timezone(timedelta(hours=8))
 BUCKET = "health-1309172277.cos.ap-shanghai.myqcloud.com"
 MAX_NOTE = 240
 MAX_PHOTOS = 6
+ALERT_STATUS = "abnormal"
 STALE = "客户、负责人、跟进或测量记录有变化，请刷新后重新选择。"
 UNCERTAIN = "尚未确认写入结果，请先刷新当天记录核对，避免重复提交。"
 
@@ -102,6 +103,7 @@ class Record:
     note: str
     photos: tuple
     request: str
+    status: str | None = None
 
 
 class Change(NamedTuple):
@@ -181,7 +183,7 @@ def array(values):
     return "{" + ",".join(json.dumps(x, ensure_ascii=False) for x in values) + "}"
 
 
-def lookup(group, day, *, vital_times=()):
+def lookup(group, day, *, vital_times=(), with_status=False):
     """Match the whole name, including punctuation. Read services by day and health data by instant."""
     if date.fromisoformat(day) > datetime.now(BJ).date():
         raise CrmError("跟进日期不能晚于北京时间今天。")
@@ -192,9 +194,9 @@ def lookup(group, day, *, vital_times=()):
       }
       records:auth_crm_service_records(where:{lead_id:{_eq:$id},service_date:{_eq:$date},
         deleted_at:{_is_null:true},id:{_gt:$after}},limit:30,order_by:{id:asc}){
-        id actor_site_user_id actor_name_snapshot version note photos request_id
+        id actor_site_user_id actor_name_snapshot version note photos request_id %s
       }
-    }"""
+    }""" % ("status" if with_status else "")
     records = []
     after = 0
     try:
@@ -216,7 +218,8 @@ def lookup(group, day, *, vital_times=()):
                     raise CrmError("当天记录不完整，无法提交。")
                 after = int(r["id"])
                 records.append(Record(after, r["actor_site_user_id"], r["actor_name_snapshot"],
-                                      r["version"], r["note"], photo_list(r["photos"]), r["request_id"]))
+                                      r["version"], r["note"], photo_list(r["photos"]), r["request_id"],
+                                      r["status"] if with_status else None))
         return Day(group, day, lead_id, owner["id"], owner["real_name"].strip()[:100],
                    tuple(reversed(records)), tuple(vital_times), health.fetch(graphql, lead_id, vital_times))
     except (TypeError, ValueError, KeyError, csv.Error):
@@ -385,19 +388,25 @@ CREATE = """mutation NewFollowup($record:auth_crm_service_records_insert_input!)
 def new_row(day, note, photos, *, menu_key=""):
     # A second click for the same logical note must not create a second service.
     logical = json.dumps([day.group, day.lead, day.date, note], ensure_ascii=False)
-    rid = (alerts.day_key(day) if alerts.is_daily(note)
+    daily = alerts.is_daily(note)
+    rid = (alerts.day_key(day) if daily
            else menu_key or hashlib.sha256(logical.encode()).hexdigest())
-    body = dict(action="create", request_id=rid, service_date=day.date, note=note, photos=photos)
+    # Leave ordinary follow-ups on the database default. Keep their request hashes unchanged.
+    fields = {"status": ALERT_STATUS} if daily else {}
+    body = dict(action="create", request_id=rid, service_date=day.date, note=note, photos=photos,
+                **fields)
     wire = json.dumps(dict(leadId=str(day.lead), body=body), ensure_ascii=False, separators=(",", ":"))
     return dict(lead_id=day.lead, service_date=day.date, actor_site_user_id=day.owner,
                 actor_name_snapshot=day.name, note=note, photos=array(photos), request_id=rid,
-                request_hash=hashlib.sha256(wire.encode()).hexdigest())
+                request_hash=hashlib.sha256(wire.encode()).hexdigest(), **fields)
 
 
 def _append_vars(day, old, note, photos):
     changes = dict(photos=array(photos), updated_at=datetime.now(timezone.utc).isoformat())
     if note != old.note:
         changes["note"] = note
+        if alerts.is_daily(note):
+            changes["status"] = ALERT_STATUS
     return dict(id=old.id, lead=day.lead, owner=day.owner, date=day.date,
                 version=old.version, before=old.note, photos=array(old.photos), changes=changes)
 
@@ -454,8 +463,8 @@ def write_records(review, day, operations, cache, vitals=()):
             or review.file.stat().st_mtime_ns != review.stamp):
         raise CrmError("本机记录已改变，请重新打开并核对。")
 
-    def reload_day():
-        return lookup(day.group, day.date, vital_times=day.vital_times)
+    def reload_day(**options):
+        return lookup(day.group, day.date, vital_times=day.vital_times, **options)
 
     prepared, targets, required = [], set(), set()
     if vitals:
@@ -509,14 +518,17 @@ def write_records(review, day, operations, cache, vitals=()):
         raise CrmError("本机记录已改变，请重新核对。")
     try:
         ids, health_ids = _write(day, prepared, vitals)
-        after = reload_day()
+        # Only batches that wrote an alert need access to the new status column.
+        has_alert = any(alerts.is_daily(note) for _, note, _, _ in prepared)
+        after = reload_day(with_status=True) if has_alert else reload_day()
         if after.lead != day.lead or len(set(ids)) != len(prepared):
             raise ValueError
         records = {r.id: r for r in after.records}
         for rid, (old, note, photos, menu_key) in zip(ids, prepared):
             row = records[rid]
             if (row.note != note or row.actor != day.owner or row.photos != tuple(photos)
-                    or (alerts.is_daily(note) and row.request != alerts.day_key(day))
+                    or (alerts.is_daily(note) and (
+                        row.request != alerts.day_key(day) or row.status != ALERT_STATUS))
                     or (menu_key and not old and row.request != menu_key)
                     or (old and row.id != old.id)
                     or (old and old.id in backfills and (
